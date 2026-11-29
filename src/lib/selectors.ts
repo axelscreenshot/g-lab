@@ -1,0 +1,222 @@
+import type { Category, Member, Priority, Room, Task } from '../types'
+import { daysUntil, deadlineMoment, dueTone, formatShort, todayIso } from './date'
+
+export const TONE_TEXT: Record<string, string> = {
+  'bg-teal-600': 'text-teal-600',
+  'bg-sky-500': 'text-sky-600',
+  'bg-emerald-500': 'text-emerald-600',
+  'bg-amber-500': 'text-amber-600',
+  'bg-rose-500': 'text-rose-600',
+  'bg-violet-500': 'text-violet-600',
+  'bg-indigo-500': 'text-indigo-600',
+}
+
+export const COLOR_HEX: Record<string, string> = {
+  'bg-teal-600': '#0d9488',
+  'bg-sky-500': '#0ea5e9',
+  'bg-emerald-500': '#10b981',
+  'bg-amber-500': '#f59e0b',
+  'bg-rose-500': '#f43f5e',
+  'bg-violet-500': '#8b5cf6',
+  'bg-indigo-500': '#6366f1',
+}
+
+export const PRIORITY_META: Record<Priority, { label: string; dot: string; text: string }> = {
+  high: { label: 'High', dot: 'bg-rose-500', text: 'text-rose-500' },
+  med: { label: 'Med', dot: 'bg-amber-500', text: 'text-amber-500' },
+  low: { label: 'Low', dot: 'bg-slate-300', text: 'text-slate-400' },
+}
+
+export const CATEGORY_LABEL: Record<Category, string> = {
+  DOCS: 'DOCS',
+  CODE: 'CODE',
+  DESIGN: 'DESIGN',
+  SLIDES: 'SLIDES',
+  OTHER: 'OTHER',
+}
+
+export const STATUS_META = [
+  { id: 'todo', label: 'To-do', dot: 'bg-slate-400' },
+  { id: 'progress', label: 'In progress', dot: 'bg-amber-500' },
+  { id: 'done', label: 'Done', dot: 'bg-emerald-500' },
+] as const
+
+export function progressTone(pct: number) {
+  if (pct < 35) {
+    return {
+      icon: 'bg-rose-50 text-rose-600',
+      bar: 'bg-rose-500',
+      text: 'text-rose-600',
+      dot: 'bg-rose-500',
+    }
+  }
+  if (pct < 70) {
+    return {
+      icon: 'bg-amber-50 text-amber-600',
+      bar: 'bg-amber-500',
+      text: 'text-amber-600',
+      dot: 'bg-amber-500',
+    }
+  }
+  return {
+    icon: 'bg-emerald-50 text-emerald-600',
+    bar: 'bg-emerald-500',
+    text: 'text-emerald-600',
+    dot: 'bg-emerald-500',
+  }
+}
+
+export interface Progress {
+  done: number
+  total: number
+  pct: number
+}
+
+export function roomProgress(room: Room): Progress {
+  const total = room.tasks.length
+  const done = room.tasks.filter((t) => t.status === 'done').length
+  return { done, total, pct: total === 0 ? 0 : Math.round((done / total) * 100) }
+}
+
+export function openTasks(room: Room): Task[] {
+  return room.tasks.filter((t) => t.status !== 'done')
+}
+
+export function memberById(members: Member[], id: string): Member | undefined {
+  return members.find((m) => m.id === id)
+}
+
+export function taskAssignees(task: Task): string[] {
+  return task.assignees.length ? task.assignees : []
+}
+
+export function workload(room: Room, members: Member[]) {
+  const open = openTasks(room)
+  const totalPoints = open.reduce((sum, t) => sum + t.points, 0)
+  const people = room.memberIds
+    .map((id) => memberById(members, id))
+    .filter((m): m is Member => Boolean(m))
+  const ideal = people.length ? totalPoints / people.length : 0
+
+  return {
+    ideal,
+    totalPoints,
+    rows: people.map((member) => {
+      const points = open
+        .filter((t) => t.assignees.includes(member.id))
+        .reduce((sum, t) => sum + t.points, 0)
+      return {
+        member,
+        points,
+        share: totalPoints === 0 ? 0 : Math.round((points / totalPoints) * 100),
+      }
+    }),
+  }
+}
+
+export function balanceScore(room: Room, members: Member[]): number {
+  const { rows, ideal } = workload(room, members)
+  if (!rows.length || ideal === 0) return 100
+  const deviation =
+    rows.reduce((sum, row) => sum + Math.abs(row.points - ideal), 0) / rows.length
+  return Math.max(0, Math.min(100, Math.round(100 - (deviation / ideal) * 100)))
+}
+
+export function contribution(room: Room, members: Member[]) {
+  const done = room.tasks.filter((t) => t.status === 'done')
+  const rows = room.memberIds
+    .map((id) => memberById(members, id))
+    .filter((m): m is Member => Boolean(m))
+    .map((member) => {
+      const count = done.filter((t) => t.assignees.includes(member.id)).length
+      return {
+        member,
+        count,
+        pct: done.length === 0 ? 0 : Math.round((count / done.length) * 100),
+      }
+    })
+    .sort((a, b) => b.count - a.count)
+
+  return { done: done.length, rows }
+}
+
+export function completedToday(room: Room): number {
+  const today = todayIso()
+  return room.tasks.filter(
+    (t) => t.status === 'done' && t.completedAt && t.completedAt.slice(0, 10) === today,
+  ).length
+}
+
+export function upcomingDeadlines(room: Room) {
+  const open = openTasks(room)
+  const now = Date.now()
+  const overdue = open.filter((t) => daysUntil(t.due) < 0).length
+  const within24 = open.filter((t) => {
+    const moment = deadlineMoment(t.due).getTime()
+    return moment >= now && moment - now <= 86_400_000
+  }).length
+  const next7 = open.filter((t) => {
+    const diff = daysUntil(t.due)
+    return diff >= 0 && diff <= 7
+  }).length
+  return { count: next7, overdue, within24 }
+}
+
+export function dueLabel(task: Task): string {
+  return task.status === 'done' ? formatShort(task.due) : formatShort(task.due)
+}
+
+export function dueClass(task: Task): string {
+  return dueTone(task.due, task.status === 'done')
+}
+
+export function taskRecap(room: Room, members: Member[]): string {
+  const { done, total, pct } = roomProgress(room)
+  const lines: string[] = []
+  lines.push(`G-Lab Project Recap — ${room.title}`)
+  lines.push('')
+  lines.push(`Team progress: ${pct}% complete (${done}/${total} tasks done)`)
+  lines.push('')
+
+  const order: Array<{ status: Task['status']; label: string }> = [
+    { status: 'todo', label: 'TO-DO' },
+    { status: 'progress', label: 'IN PROGRESS' },
+  ]
+
+  for (const bucket of order) {
+    const tasks = room.tasks.filter((t) => t.status === bucket.status)
+    for (const t of tasks) {
+      const names = t.assignees
+        .map((id) => memberById(members, id)?.name ?? id)
+        .join(', ')
+      lines.push(`${bucket.label} · ${t.title}`)
+      lines.push(`→ ${names || 'Unassigned'} · Due ${formatShort(t.due)}`)
+      lines.push('')
+    }
+  }
+
+  lines.push("Let's keep the momentum going!")
+  return lines.join('\n')
+}
+
+export function makeInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean)
+  if (!parts.length) return 'GL'
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase()
+  return (parts[0][0] + parts[1][0]).toUpperCase()
+}
+
+export const AVATAR_COLORS = [
+  'bg-teal-600',
+  'bg-sky-500',
+  'bg-emerald-500',
+  'bg-amber-500',
+  'bg-rose-500',
+  'bg-violet-500',
+  'bg-indigo-500',
+]
+
+export function nextAvatarColor(existing: Member[]): string {
+  const used = new Set(existing.map((m) => m.color))
+  return AVATAR_COLORS.find((c) => !used.has(c)) ?? AVATAR_COLORS[existing.length % AVATAR_COLORS.length]
+}
