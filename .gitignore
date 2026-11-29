@@ -1,0 +1,41 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+deploy/
+
+# Local project data: SQLite database, WAL/SHM files and uploaded attachments.
+# The server recreates the demo database and seed files on first run.
+server/data/
+
+# Environment files and secrets (keep .env.example if you add one)
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+.dev-server.log
+
+# Tooling caches
+.vite/
+*.tsbuildinfo
+coverage/
+.cache/
+
+# Local-only config; the lockfile for Bun is bun.lock and should be committed
+*.local
+package-lock.json
+
+# Freebuff workspace metadata and chat attachments
+.freebuff/
+.cloud-attachments/
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
