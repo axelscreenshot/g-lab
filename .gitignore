@@ -1,8 +1,0 @@
-node_modules
-dist
-.dev-server.log
-*.local
-.cloud-attachments
-.freebuff
-deploy
-package-lock.json
