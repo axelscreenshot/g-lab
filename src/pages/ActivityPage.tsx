@@ -65,13 +65,13 @@ export function ActivityPage({
 
       <section className="mt-7 grid grid-cols-2 gap-3 sm:grid-cols-4">
         {[
-          { label: 'Open tasks', value: openCount, color: 'text-teal-600' },
+          { label: 'To-do', value: openCount, color: 'text-teal-600' },
           { label: 'In progress', value: progressCount, color: 'text-sky-600' },
           { label: 'Waiting approval', value: approvalCount, color: 'text-sky-700' },
           { label: 'Completed', value: doneCount, color: 'text-emerald-600' },
         ].map((stat) => (
           <div key={stat.label} className="border border-slate-200 bg-white p-4 shadow-sm">
-            <p className="text-[9px] font-bold uppercase tracking-[.13em] text-slate-400">
+            <p className="text-[11px] font-bold uppercase tracking-[.13em] text-slate-400">
               {stat.label}
             </p>
             <p className={`mt-2 text-2xl font-extrabold tabular-nums ${stat.color}`}>
@@ -86,7 +86,7 @@ export function ActivityPage({
           <div className="panel">
             <div className="panel-head">
               <h3 className="panel-title">Approval inbox</h3>
-              <span className="flex items-center gap-1 text-[10px] font-semibold text-sky-700">
+              <span className="flex items-center gap-1 text-xs font-semibold text-sky-700">
                 <Clock size={11} />
                 {approvals.length} waiting for review
               </span>
@@ -118,8 +118,8 @@ export function ActivityPage({
       <section className="mt-5 grid gap-4 lg:grid-cols-[1.15fr_1fr]">
         <div className="panel">
           <div className="panel-head">
-            <h3 className="panel-title">To-do list</h3>
-            <span className="text-[10px] text-slate-400">
+            <h3 className="panel-title">Open tasks</h3>
+            <span className="text-xs text-slate-400">
               {queue.length} remaining
             </span>
           </div>
@@ -149,7 +149,7 @@ export function ActivityPage({
         <div className="panel">
           <div className="panel-head">
             <h3 className="panel-title">Work log</h3>
-            <span className="text-[10px] text-slate-400">{logs.length} recent events</span>
+            <span className="text-xs text-slate-400">{logs.length} recent events</span>
           </div>
           <div className="divide-y divide-slate-100">
             {logs.map((log) => (
@@ -160,10 +160,10 @@ export function ActivityPage({
                   />
                   <div className="min-w-0">
                     <p className="text-[11px] font-bold text-slate-800">{log.action}</p>
-                    <p className="mt-1 text-[10px] leading-relaxed text-slate-500">
+                    <p className="mt-1 text-xs leading-relaxed text-slate-500">
                       {log.detail}
                     </p>
-                    <p className="mt-1.5 text-[9px] font-semibold uppercase tracking-[.1em] text-slate-400">
+                    <p className="mt-1.5 text-[11px] font-semibold uppercase tracking-[.1em] text-slate-400">
                       {logTimeLabel(log.at)}
                     </p>
                   </div>
@@ -234,7 +234,7 @@ function ApprovalRow({
           >
             {task.title}
           </button>
-          <p className="mt-1 text-[9px] text-slate-400">
+          <p className="mt-1 text-[11px] text-slate-400">
             {room.title} · {assignees.map((member) => member.name).join(', ') || 'Unassigned'} ·{' '}
             {task.submissions?.length ?? 0} file{(task.submissions?.length ?? 0) === 1 ? '' : 's'}
           </p>
@@ -317,28 +317,35 @@ function ActivityTaskRow({
           </button>
         </div>
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5 pl-3.5">
-          <span className="border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[9px] font-semibold text-slate-500">
+          <span className="border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-semibold text-slate-500">
             {formatShort(task.due)} · 23:59 WIB
           </span>
-          <span className="bg-slate-100 px-1.5 py-0.5 text-[9px] font-semibold text-slate-500">
+          <span className="bg-slate-100 px-1.5 py-0.5 text-[11px] font-semibold text-slate-500">
             {STATUS_LABEL[task.status]}
           </span>
-          <span className="truncate text-[9px] text-slate-400">{room.title}</span>
+          <span className="truncate text-[11px] text-slate-400">{room.title}</span>
         </div>
         {assignee && (
-          <p className="mt-1 pl-3.5 text-[9px] text-slate-400">Assigned to {assignee.name}</p>
+          <p className="mt-1 pl-3.5 text-[11px] text-slate-400">Assigned to {assignee.name}</p>
         )}
       </div>
       {task.status === 'approval' ? (
-        <span className="shrink-0 border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-[9px] font-bold text-sky-700">
+        <span className="shrink-0 border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-[11px] font-bold text-sky-700">
           Awaiting approval
         </span>
-      ) : (
+      ) : task.status === 'progress' && (task.submissions?.length ?? 0) > 0 ? (
         <button type="button" onClick={onSubmit} className="secondary-btn shrink-0">
           <Check size={13} />
           Submit
         </button>
-      )}
+      ) : task.status === 'progress' ? (
+        <span
+          className="shrink-0 border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-400"
+          title="Attach work in the task before submitting for approval"
+        >
+          Attach work first
+        </span>
+      ) : null}
     </div>
   )
 }

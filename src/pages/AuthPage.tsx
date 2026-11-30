@@ -68,7 +68,7 @@ export function AuthPage() {
                 <div className="text-[15px] font-extrabold tracking-tight text-slate-900">
                   G-Lab
                 </div>
-                <div className="text-[9px] font-semibold uppercase tracking-[.17em] text-slate-400">
+                <div className="text-[11px] font-semibold uppercase tracking-[.17em] text-slate-400">
                   Plan fairly. Deliver together.
                 </div>
               </div>
@@ -264,7 +264,7 @@ export function AuthPage() {
                   </span>
                   AI Balanced Task Split
                 </div>
-                <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-[9px] font-bold text-emerald-700">
+                <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-700">
                   PREVIEW
                 </span>
               </div>
@@ -283,7 +283,7 @@ export function AuthPage() {
                     <div className="flex items-center gap-2">
                       <div
                         title={row.name}
-                        className={`profile-avatar grid size-7 place-items-center rounded-full text-[9px] font-bold text-white ${row.color}`}
+                        className={`profile-avatar grid size-7 place-items-center rounded-full text-[11px] font-bold text-white ${row.color}`}
                       >
                         {row.initials}
                       </div>
@@ -295,7 +295,7 @@ export function AuthPage() {
                         style={{ width: `${row.value}%` }}
                       />
                     </div>
-                    <span className="text-right text-[10px] font-bold tabular-nums text-slate-500">
+                    <span className="text-right text-xs font-bold tabular-nums text-slate-500">
                       {row.value}%
                     </span>
                   </div>
@@ -303,10 +303,10 @@ export function AuthPage() {
               </div>
 
               <div className="mt-5 flex items-center justify-between border-t border-slate-100 pt-3">
-                <span className="text-[9px] font-semibold uppercase tracking-[.12em] text-slate-400">
+                <span className="text-[11px] font-semibold uppercase tracking-[.12em] text-slate-400">
                   Workload preview
                 </span>
-                <span className="text-[9px] font-bold text-teal-700">4 members · 13 tasks</span>
+                <span className="text-[11px] font-bold text-teal-700">4 members · 13 tasks</span>
               </div>
             </div>
 
@@ -429,7 +429,7 @@ function ForgotPasswordModal({
               autoFocus
             />
           </label>
-          <p className="text-[10px] leading-relaxed text-slate-400">
+          <p className="text-xs leading-relaxed text-slate-400">
             The code expires after 15 minutes and can only be used once.
           </p>
           {error && <p className="text-xs font-semibold text-rose-600">{error}</p>}

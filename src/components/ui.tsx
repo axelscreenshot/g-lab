@@ -1,11 +1,11 @@
-import { useEffect, type ReactNode } from 'react'
+import { useEffect, useId, useRef, type ReactNode } from 'react'
 import { X } from 'lucide-react'
 import type { Member } from '../types'
 
 const AVATAR_SIZES = {
-  xs: 'size-5 text-[8px]',
-  sm: 'size-6 text-[9px]',
-  md: 'size-7 text-[10px]',
+  xs: 'size-5 text-[10px]',
+  sm: 'size-6 text-[11px]',
+  md: 'size-7 text-xs',
   lg: 'size-9 text-[11px]',
   xl: 'size-11 text-xs',
 } as const
@@ -93,6 +93,12 @@ const WIDTHS = {
   '2xl': 'max-w-3xl',
 } as const
 
+/** Nested dialogs keep only the topmost one handling Escape and Tab. */
+const modalStack: HTMLElement[] = []
+
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
 export function Modal({
   title,
   subtitle,
@@ -110,13 +116,62 @@ export function Modal({
   width?: keyof typeof WIDTHS
   bodyClassName?: string
 }) {
+  const titleId = useId()
+  const panelRef = useRef<HTMLDivElement>(null)
+  const closeRef = useRef(onClose)
+
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-    }
-    document.addEventListener('keydown', onKeyDown)
-    return () => document.removeEventListener('keydown', onKeyDown)
+    closeRef.current = onClose
   }, [onClose])
+
+  // Focus is trapped inside the dialog and returned to the trigger on close.
+  useEffect(() => {
+    const panel = panelRef.current
+    if (!panel) return undefined
+    const previous = document.activeElement as HTMLElement | null
+    modalStack.push(panel)
+    // Keep an explicit autoFocus target if the browser already moved focus.
+    if (!panel.contains(document.activeElement)) panel.focus({ preventScroll: true })
+
+    const items = () =>
+      Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+        (element) => element.offsetParent !== null,
+      )
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (modalStack[modalStack.length - 1] !== panel) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        closeRef.current()
+        return
+      }
+      if (event.key !== 'Tab') return
+      const focusable = items()
+      if (focusable.length === 0) {
+        event.preventDefault()
+        return
+      }
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      const active = document.activeElement
+      const inside = panel.contains(active)
+      if (event.shiftKey && (active === first || !inside)) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && (active === last || !inside)) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      const index = modalStack.indexOf(panel)
+      if (index !== -1) modalStack.splice(index, 1)
+      if (previous && document.contains(previous)) previous.focus()
+    }
+  }, [])
 
   return (
     <div
@@ -126,23 +181,30 @@ export function Modal({
       }}
     >
       <div
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
-        aria-label={title}
-        className={`animate-fade-in flex max-h-[92vh] w-full flex-col border border-slate-200 bg-white shadow-2xl sm:max-h-[86vh] ${WIDTHS[width]}`}
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        className={`animate-fade-in flex max-h-[92dvh] w-full flex-col border border-slate-200 bg-white shadow-2xl focus:outline-none sm:max-h-[86vh] ${WIDTHS[width]}`}
       >
         <div className="flex items-start justify-between gap-4 border-b border-slate-100 px-5 py-4">
           <div>
-            <h2 className="text-sm font-extrabold tracking-tight text-slate-950">{title}</h2>
+            <h2
+              id={titleId}
+              className="text-base font-extrabold tracking-tight text-slate-950"
+            >
+              {title}
+            </h2>
             {subtitle && <p className="mt-1 text-xs text-slate-500">{subtitle}</p>}
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close dialog"
-            className="grid size-7 shrink-0 place-items-center text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+            className="grid size-9 shrink-0 place-items-center text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
           >
-            <X size={16} />
+            <X size={18} />
           </button>
         </div>
         <div className={`scrollbar-thin flex-1 overflow-y-auto ${bodyClassName}`}>{children}</div>
@@ -189,10 +251,10 @@ export function AiPlaceholder({
   return (
     <div className="border border-dashed border-teal-300 bg-teal-50/50 p-5">
       <div className="flex items-center gap-2">
-        <span className="rounded-full bg-white px-2 py-0.5 text-[9px] font-bold uppercase tracking-[.12em] text-teal-700 ring-1 ring-teal-200">
+        <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-bold uppercase tracking-[.12em] text-teal-700 ring-1 ring-teal-200">
           Placeholder
         </span>
-        <span className="text-[10px] font-bold uppercase tracking-[.12em] text-slate-400">
+        <span className="text-xs font-bold uppercase tracking-[.12em] text-slate-400">
           AI integration pending
         </span>
       </div>

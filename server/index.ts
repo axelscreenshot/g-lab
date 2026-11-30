@@ -37,12 +37,14 @@ import {
   canDeleteComment,
   canDeleteSubmission,
   canLeaveRoom,
-  canMoveTask,
+  canSetTaskStatus,
   permissions,
 } from './permissions'
-import { seedIfEmpty } from './seed'
+import { ensureDemoTeamRoom, seedIfEmpty } from './seed'
+import { GeminiPlanError, generateTaskPlan, geminiConfigured } from './gemini'
 
 seedIfEmpty()
+ensureDemoTeamRoom()
 
 const PORT = Number(process.env.GLAB_API_PORT ?? 5175)
 const MAX_UPLOAD_BYTES = 8 * 1024 * 1024
@@ -68,6 +70,23 @@ const AVATAR_COLORS = [
   'bg-violet-500',
   'bg-indigo-500',
 ]
+const AI_RATE_LIMIT = 5
+const AI_RATE_WINDOW_MS = 60_000
+const aiRequestTimes = new Map<string, number[]>()
+
+function allowAiRequest(memberId: string): boolean {
+  const now = Date.now()
+  const recent = (aiRequestTimes.get(memberId) ?? []).filter(
+    (timestamp) => now - timestamp < AI_RATE_WINDOW_MS,
+  )
+  if (recent.length >= AI_RATE_LIMIT) {
+    aiRequestTimes.set(memberId, recent)
+    return false
+  }
+  recent.push(now)
+  aiRequestTimes.set(memberId, recent)
+  return true
+}
 
 interface RoomRow {
   id: string
@@ -906,30 +925,28 @@ async function restoreTask(memberId: string, taskId: string) {
   return okState(memberId, `${row.title} restored`)
 }
 
-async function moveTask(request: Request, memberId: string, taskId: string) {
-  const task = taskById(taskId)
-  if (!task) return fail('Task not found.', 404)
-  const room = memberRoom(task.room_id, memberId)
-  if (!room) return fail('Task not found.', 404)
-
-  const body = await readBody(request)
-  const direction = num(body?.direction)
-  if (direction !== -1 && direction !== 1) return fail('Pick a valid direction.')
-
-  const index = STATUS_ORDER.indexOf(task.status)
-  const nextIndex = Math.min(STATUS_ORDER.length - 1, Math.max(0, index + direction))
-  if (nextIndex === index) return fail('This task cannot move any further.')
-  const nextStatus = STATUS_ORDER[nextIndex]
-
-  const assignees = taskAssignees(taskId)
-  const hasSubmission = taskSubmissions(taskId).length > 0
+/**
+ * One transition path for the arrow buttons and drag & drop, so both entry
+ * points apply the same permission matrix, logging and notifications.
+ */
+async function changeTaskStatus(
+  memberId: string,
+  task: TaskRow,
+  room: RoomRow,
+  nextStatus: Status,
+) {
+  const assignees = taskAssignees(task.id)
+  const hasSubmission = taskSubmissions(task.id).length > 0
   const context = {
     isLeader: room.owner_id === memberId,
     isAssignee: assignees.includes(memberId),
     status: task.status,
     hasSubmission,
   }
-  if (!canMoveTask(context, direction, nextStatus)) {
+  if (!canSetTaskStatus(context, nextStatus)) {
+    if (nextStatus === 'approval' && task.status !== 'progress') {
+      return fail('Move the task to In progress before sending it for approval.')
+    }
     if (nextStatus === 'approval' && !hasSubmission) {
       return fail('Attach your completed work before submitting for approval.')
     }
@@ -939,7 +956,7 @@ async function moveTask(request: Request, memberId: string, taskId: string) {
   db.prepare('UPDATE tasks SET status = ?, completed_at = ? WHERE id = ?').run(
     nextStatus,
     nextStatus === 'done' ? new Date().toISOString() : null,
-    taskId,
+    task.id,
   )
 
   if (task.status === 'done') {
@@ -966,7 +983,7 @@ async function moveTask(request: Request, memberId: string, taskId: string) {
       kind: 'submitted',
       title: `${task.title} needs your approval`,
       body: `${memberName(memberId)} submitted this task in ${room.title}.`,
-      taskId,
+      taskId: task.id,
     })
     bumpVersion()
     return okState(memberId, `${task.title} submitted for approval`)
@@ -980,7 +997,7 @@ async function moveTask(request: Request, memberId: string, taskId: string) {
       `Approved the submitted work in ${room.title}.`,
       'done',
     )
-    notifyAssignees(taskId, memberId, {
+    notifyAssignees(task.id, memberId, {
       kind: 'approved',
       roomId: room.id,
       title: `${task.title} was approved`,
@@ -990,15 +1007,54 @@ async function moveTask(request: Request, memberId: string, taskId: string) {
     return okState(memberId, `Approved ${task.title}`)
   }
 
+  const reopened = task.status === 'approval'
   addLog(
     memberId,
     task.room_id,
     `Moved ${task.title} to ${STATUS_LABEL[nextStatus]}`,
-    `Updated the task status in ${room.title}.`,
+    `${reopened ? 'Sent the task back' : 'Updated the task status'} in ${room.title}.`,
     'progress',
   )
   bumpVersion()
-  return okState(memberId, `Moved ${task.title} to ${STATUS_LABEL[nextStatus]}`)
+  return okState(
+    memberId,
+    reopened
+      ? `Sent ${task.title} back to ${STATUS_LABEL[nextStatus]}`
+      : `Moved ${task.title} to ${STATUS_LABEL[nextStatus]}`,
+  )
+}
+
+async function setTaskStatus(request: Request, memberId: string, taskId: string) {
+  const task = taskById(taskId)
+  if (!task) return fail('Task not found.', 404)
+  const room = memberRoom(task.room_id, memberId)
+  if (!room) return fail('Task not found.', 404)
+
+  const body = await readBody(request)
+  const nextStatus = text(body?.status) as Status
+  if (!STATUS_ORDER.includes(nextStatus)) return fail('Pick a valid column.')
+  if (nextStatus === task.status) return okState(memberId)
+  return changeTaskStatus(memberId, task, room, nextStatus)
+}
+
+async function moveTask(request: Request, memberId: string, taskId: string) {
+  const task = taskById(taskId)
+  if (!task) return fail('Task not found.', 404)
+  const room = memberRoom(task.room_id, memberId)
+  if (!room) return fail('Task not found.', 404)
+
+  const body = await readBody(request)
+  const direction = num(body?.direction)
+  if (direction !== -1 && direction !== 1) return fail('Pick a valid direction.')
+
+  const index = STATUS_ORDER.indexOf(task.status)
+  const nextIndex = Math.min(STATUS_ORDER.length - 1, Math.max(0, index + direction))
+  if (nextIndex === index) return fail('This task cannot move any further.')
+  // Reopening approved work goes straight back to In progress, not to the
+  // approval queue it came from.
+  const nextStatus =
+    task.status === 'done' && direction === -1 ? 'progress' : STATUS_ORDER[nextIndex]
+  return changeTaskStatus(memberId, task, room, nextStatus)
 }
 
 async function submitTask(memberId: string, taskId: string) {
@@ -1292,6 +1348,277 @@ async function markNotificationsRead(request: Request, memberId: string) {
   return okState(memberId, ids.length ? 'Notification marked as read' : 'Notifications cleared')
 }
 
+async function importRoomData(request: Request, memberId: string, roomId: string) {
+  const room = memberRoom(roomId, memberId)
+  if (!room) return fail('Room not found.', 404)
+  if (room.owner_id !== memberId) return fail('Only the project leader can import tasks.', 403)
+
+  const body = await readBody(request)
+  const rows = Array.isArray(body?.tasks) ? (body.tasks as unknown[]) : null
+  if (!rows) return fail('This backup file has no task list.')
+  if (rows.length === 0) return fail('The backup file has no tasks to import.')
+  if (rows.length > 200) return fail('Import at most 200 tasks at a time.')
+
+  const people = db
+    .prepare(
+      `SELECT m.id, m.name FROM room_members rm
+       JOIN members m ON m.id = rm.member_id WHERE rm.room_id = ?`,
+    )
+    .all(roomId) as { id: string; name: string }[]
+  const byName = new Map(people.map((person) => [person.name.trim().toLowerCase(), person.id]))
+  const memberFor = (value: unknown): string | null => {
+    if (typeof value !== 'string') return null
+    return byName.get(value.trim().toLowerCase()) ?? null
+  }
+
+  interface PreparedComment {
+    author: string
+    body: string
+    at: string
+  }
+  interface PreparedRevision {
+    by: string
+    note: string
+    at: string
+  }
+  interface PreparedTask {
+    id: string
+    title: string
+    description: string | null
+    category: Category
+    priority: Priority
+    assignees: string[]
+    due: string
+    points: number
+    status: Status
+    createdAt: string
+    completedAt: string | null
+    comments: PreparedComment[]
+    revisions: PreparedRevision[]
+  }
+
+  const prepared: PreparedTask[] = []
+  for (let index = 0; index < rows.length; index += 1) {
+    const raw = rows[index]
+    if (!raw || typeof raw !== 'object') return fail(`Task ${index + 1} is not valid.`)
+    const item = raw as Record<string, unknown>
+
+    const title = text(item.title).trim()
+    if (!title) return fail(`Task ${index + 1} needs a title.`)
+    if (title.length > 90) return fail(`Task ${index + 1} has a title longer than 90 characters.`)
+    const description = text(item.description).trim()
+    if (description.length > 300) {
+      return fail(`Task ${index + 1} has a description longer than 300 characters.`)
+    }
+
+    const rawCategory = text(item.category) as Category
+    const rawPriority = text(item.priority) as Priority
+    const rawStatus = text(item.status) as Status
+    const points = num(item.points) ?? 2
+    const due = isIsoDate(text(item.due)) ? text(item.due) : addDays(5)
+    const createdAt = Number.isNaN(Date.parse(text(item.createdAt)))
+      ? new Date().toISOString()
+      : new Date(text(item.createdAt)).toISOString()
+    const status = STATUS_ORDER.includes(rawStatus) ? rawStatus : 'todo'
+    const completedAt =
+      status === 'done'
+        ? Number.isNaN(Date.parse(text(item.completedAt)))
+          ? new Date().toISOString()
+          : new Date(text(item.completedAt)).toISOString()
+        : null
+
+    const names = Array.isArray(item.assignees)
+      ? (item.assignees as unknown[]).filter(
+          (value): value is string => typeof value === 'string',
+        )
+      : []
+    const mapped = names.map(memberFor).filter((id): id is string => Boolean(id))
+
+    const comments = (Array.isArray(item.comments) ? (item.comments as unknown[]) : [])
+      .slice(0, 100)
+      .map((entry) => {
+        if (!entry || typeof entry !== 'object') return null
+        const comment = entry as Record<string, unknown>
+        const commentBody = text(comment.body).trim().slice(0, 600)
+        if (!commentBody) return null
+        const at = Number.isNaN(Date.parse(text(comment.at)))
+          ? new Date().toISOString()
+          : new Date(text(comment.at)).toISOString()
+        return { author: memberFor(comment.author) ?? memberId, body: commentBody, at }
+      })
+      .filter((entry): entry is PreparedComment => Boolean(entry))
+
+    const revisions = (Array.isArray(item.revisions) ? (item.revisions as unknown[]) : [])
+      .slice(0, 50)
+      .map((entry) => {
+        if (!entry || typeof entry !== 'object') return null
+        const revision = entry as Record<string, unknown>
+        const note = text(revision.note).trim().slice(0, 400)
+        if (!note) return null
+        const at = Number.isNaN(Date.parse(text(revision.at)))
+          ? new Date().toISOString()
+          : new Date(text(revision.at)).toISOString()
+        return { by: memberFor(revision.by) ?? memberId, note, at }
+      })
+      .filter((entry): entry is PreparedRevision => Boolean(entry))
+
+    prepared.push({
+      id: newId('task'),
+      title,
+      description: description || null,
+      category: CATEGORIES.includes(rawCategory) ? rawCategory : 'OTHER',
+      priority: PRIORITIES.includes(rawPriority) ? rawPriority : 'med',
+      assignees: mapped.length ? [...new Set(mapped)] : [memberId],
+      due,
+      points: Math.min(10, Math.max(1, Math.round(points))),
+      status,
+      createdAt,
+      completedAt,
+      comments,
+      revisions,
+    })
+  }
+
+  db.transaction(() => {
+    for (const task of prepared) {
+      db.prepare(
+        `INSERT INTO tasks (id, room_id, title, description, category, priority, assignees,
+          due, points, status, completed_at, created_at, revision, attachment_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+      ).run(
+        task.id,
+        roomId,
+        task.title,
+        task.description,
+        task.category,
+        task.priority,
+        JSON.stringify(task.assignees),
+        task.due,
+        task.points,
+        task.status,
+        task.completedAt,
+        task.createdAt,
+      )
+      for (const comment of task.comments) {
+        db.prepare(
+          'INSERT INTO comments (id, task_id, member_id, body, at) VALUES (?, ?, ?, ?, ?)',
+        ).run(newId('comment'), task.id, comment.author, comment.body, comment.at)
+      }
+      for (const revision of task.revisions) {
+        db.prepare('INSERT INTO revisions (id, task_id, note, by, at) VALUES (?, ?, ?, ?, ?)').run(
+          newId('rev'),
+          task.id,
+          revision.note,
+          revision.by,
+          revision.at,
+        )
+      }
+    }
+    addLog(
+      memberId,
+      roomId,
+      `Imported ${prepared.length} tasks`,
+      `Restored a JSON backup into ${room.title}.`,
+      'comment',
+    )
+  })()
+
+  bumpVersion()
+  return okState(
+    memberId,
+    `${prepared.length} task${prepared.length === 1 ? '' : 's'} imported`,
+  )
+}
+
+async function resetRoomData(memberId: string, roomId: string) {
+  const room = memberRoom(roomId, memberId)
+  if (!room) return fail('Room not found.', 404)
+  if (room.owner_id !== memberId) {
+    return fail('Only the project leader can reset this room.', 403)
+  }
+
+  const fileIds = (
+    db.prepare('SELECT id FROM files WHERE room_id = ?').all(roomId) as { id: string }[]
+  ).map((row) => row.id)
+
+  db.transaction(() => {
+    db.prepare('DELETE FROM tasks WHERE room_id = ?').run(roomId)
+    addLog(
+      memberId,
+      roomId,
+      `Reset ${room.title}`,
+      'Every task, submission and comment was cleared from the room.',
+      'progress',
+    )
+  })()
+
+  await deleteStoredFiles(fileIds)
+  bumpVersion()
+  return okState(memberId, `${room.title} data reset`)
+}
+
+async function splitTasksWithAi(request: Request, memberId: string, roomId: string) {
+  const room = memberRoom(roomId, memberId)
+  if (!room) return fail('Room not found.', 404)
+  if (room.owner_id !== memberId) {
+    return fail('Only the project leader can use AI planning.', 403)
+  }
+  if (!geminiConfigured()) {
+    return fail(
+      'Gemini is not configured on the server. Add GEMINI_API_KEY to .env and restart.',
+      503,
+    )
+  }
+  if (!allowAiRequest(memberId)) {
+    return fail('You have reached the AI request limit. Try again in a minute.', 429)
+  }
+
+  const body = await readBody(request)
+  const notes = text(body?.notes).trim().slice(0, 1200)
+  const requestedCount = Math.round(num(body?.count) ?? 5)
+  const count = Math.min(8, Math.max(3, requestedCount))
+
+  const state = buildState(memberId)
+  const roomState = state.rooms.find((item) => item.id === roomId)
+  if (!roomState) return fail('Room not found.', 404)
+
+  const members = roomState.memberIds
+    .map((id) => state.members.find((member) => member.id === id))
+    .filter((member): member is NonNullable<typeof member> => Boolean(member))
+  const existingTasks = roomState.tasks.map((task) => ({
+    title: task.title,
+    status: STATUS_LABEL[task.status],
+    assignees: task.assignees.map(
+      (id) => state.members.find((member) => member.id === id)?.name ?? 'Member',
+    ),
+  }))
+
+  try {
+    const plan = await generateTaskPlan({
+      roomTitle: room.title,
+      roomDescription: room.description,
+      deadline: room.deadline,
+      today: isoDate(new Date()),
+      ownerId: room.owner_id,
+      members: members.map((member) => ({
+        id: member.id,
+        name: member.name,
+        role: member.role,
+      })),
+      existingTasks,
+      notes,
+      count,
+    })
+    return json({ ok: true, model: plan.model, tasks: plan.tasks })
+  } catch (error) {
+    if (error instanceof GeminiPlanError) {
+      return fail(error.message, error.status)
+    }
+    console.error('[G-Lab] Gemini planning failed', error)
+    return fail('Could not generate tasks with Gemini right now.', 502)
+  }
+}
+
 const server = Bun.serve({
   port: PORT,
   hostname: '127.0.0.1',
@@ -1366,6 +1693,17 @@ const server = Bun.serve({
         return createTask(request, memberId, roomTasks[1])
       }
 
+      const roomAi = path.match(/^\/api\/rooms\/([A-Za-z0-9-]+)\/ai\/split$/)
+      if (method === 'POST' && roomAi) {
+        return splitTasksWithAi(request, memberId, roomAi[1])
+      }
+
+      const roomData = path.match(/^\/api\/rooms\/([A-Za-z0-9-]+)\/(import|reset)$/)
+      if (method === 'POST' && roomData) {
+        if (roomData[2] === 'import') return importRoomData(request, memberId, roomData[1])
+        return resetRoomData(memberId, roomData[1])
+      }
+
       const taskPatch = path.match(/^\/api\/tasks\/([A-Za-z0-9-]+)$/)
       if (taskPatch && method === 'PATCH') return updateTask(request, memberId, taskPatch[1])
       if (taskPatch && method === 'DELETE') return deleteTask(memberId, taskPatch[1])
@@ -1375,6 +1713,11 @@ const server = Bun.serve({
       )
       if (method === 'DELETE' && submissionDelete) {
         return removeSubmission(memberId, submissionDelete[1], submissionDelete[2])
+      }
+
+      const taskStatus = path.match(/^\/api\/tasks\/([A-Za-z0-9-]+)\/status$/)
+      if (method === 'POST' && taskStatus) {
+        return setTaskStatus(request, memberId, taskStatus[1])
       }
 
       const taskAction = path.match(

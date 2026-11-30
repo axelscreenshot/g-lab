@@ -13,7 +13,9 @@ import type {
   Category,
   Member,
   Priority,
+  Status,
 } from '../types'
+import type { RoomBackupTask } from './backup'
 import { api, type TaskPatch } from './api'
 
 interface AuthResult {
@@ -51,15 +53,13 @@ interface RoomResult {
 }
 
 interface UndoState {
-  taskId: string
-  title: string
-  expiresAt: string
+  taskIds: string[]
+  label: string
 }
 
 interface MoveResult {
   ok: boolean
   error?: string
-  undo?: UndoState
 }
 
 interface ResetResult {
@@ -84,8 +84,18 @@ interface StoreValue {
   joinRoom: (code: string) => Promise<RoomResult>
   removeRoom: (roomId: string) => Promise<void>
   addTask: (roomId: string, input: AddTaskInput) => Promise<MoveResult>
+  addTasks: (
+    roomId: string,
+    inputs: AddTaskInput[],
+  ) => Promise<{ ok: boolean; added: number; error?: string }>
   updateTask: (taskId: string, patch: TaskPatch) => Promise<MoveResult>
   moveTask: (roomId: string, taskId: string, direction: -1 | 1) => Promise<MoveResult>
+  moveTaskTo: (taskId: string, status: Status) => Promise<MoveResult>
+  deleteTasks: (
+    taskIds: string[],
+  ) => Promise<{ ok: boolean; deleted: number; error?: string }>
+  importTasks: (roomId: string, tasks: RoomBackupTask[]) => Promise<MoveResult>
+  resetRoom: (roomId: string) => Promise<MoveResult>
   submitWork: (roomId: string, taskId: string, file: File) => Promise<MoveResult>
   submitForApproval: (roomId: string, taskId: string) => Promise<MoveResult>
   requestRevision: (roomId: string, taskId: string, note: string) => Promise<MoveResult>
@@ -103,6 +113,7 @@ const StoreContext = createContext<StoreValue | null>(null)
 /** Realtime SSE is primary; this poll only repairs a dropped stream. */
 const POLL_INTERVAL_MS = 15000
 const PRESENCE_INTERVAL_MS = 15000
+const UNDO_NOTICE_DURATION_MS = 5000
 
 export function StoreProvider({
   initialState,
@@ -145,7 +156,7 @@ export function StoreProvider({
         return { ok: false, error: message }
       }
       if (result.message) notify(result.message)
-      return { ok: true, undo: result.undo }
+      return { ok: true }
     },
     [notify],
   )
@@ -153,10 +164,7 @@ export function StoreProvider({
   const offerUndo = useCallback((next: UndoState) => {
     setUndo(next)
     if (undoTimer.current) window.clearTimeout(undoTimer.current)
-    undoTimer.current = window.setTimeout(
-      () => setUndo(null),
-      Math.max(1000, Date.parse(next.expiresAt) - Date.now()),
-    )
+    undoTimer.current = window.setTimeout(() => setUndo(null), UNDO_NOTICE_DURATION_MS)
   }, [])
 
   const refreshState = useCallback(async () => {
@@ -356,6 +364,36 @@ export function StoreProvider({
     [notify, settle],
   )
 
+  const addTasks = useCallback(
+    async (
+      roomId: string,
+      inputs: AddTaskInput[],
+    ): Promise<{ ok: boolean; added: number; error?: string }> => {
+      let added = 0
+      for (const input of inputs) {
+        const result = await api.addTask(roomId, {
+          title: input.title,
+          description: input.description,
+          category: input.category,
+          priority: input.priority,
+          points: input.points,
+          assignees: input.assignees,
+          due: input.due,
+        })
+        if (result.state) setState(result.state)
+        if (!result.ok) {
+          const message = result.error ?? 'Some AI tasks could not be added.'
+          notify(`Added ${added} of ${inputs.length} tasks. ${message}`)
+          return { ok: false, added, error: message }
+        }
+        added += 1
+      }
+      notify(`${added} AI task${added === 1 ? '' : 's'} added to To-do`)
+      return { ok: true, added }
+    },
+    [notify],
+  )
+
   const updateTask = useCallback(
     async (taskId: string, patch: TaskPatch): Promise<MoveResult> => {
       const result = await api.updateTask(taskId, patch)
@@ -368,6 +406,64 @@ export function StoreProvider({
     async (_roomId: string, taskId: string, direction: -1 | 1): Promise<MoveResult> => {
       const result = await api.moveTask(taskId, direction)
       return settle(result, 'Could not move the task.')
+    },
+    [settle],
+  )
+
+  const moveTaskTo = useCallback(
+    async (taskId: string, status: Status): Promise<MoveResult> => {
+      const result = await api.setTaskStatus(taskId, status)
+      return settle(result, 'Could not move the task.')
+    },
+    [settle],
+  )
+
+  const deleteTasks = useCallback(
+    async (
+      taskIds: string[],
+    ): Promise<{ ok: boolean; deleted: number; error?: string }> => {
+      const restored: UndoState['taskIds'] = []
+      let deleted = 0
+      let error = ''
+
+      for (const taskId of taskIds) {
+        const result = await api.deleteTask(taskId)
+        if (result.state) setState(result.state)
+        if (result.ok && result.undo) {
+          deleted += 1
+          restored.push(result.undo.taskId)
+        } else if (!result.ok) {
+          error = result.error ?? 'Some tasks could not be deleted.'
+        }
+      }
+
+      if (restored.length) {
+        offerUndo({
+          taskIds: restored,
+          label: `${restored.length} task${restored.length === 1 ? '' : 's'}`,
+        })
+        notify(`${restored.length} task${restored.length === 1 ? '' : 's'} deleted`)
+      } else if (error) {
+        notify(error)
+      }
+
+      return { ok: restored.length > 0, deleted, error: error || undefined }
+    },
+    [notify, offerUndo],
+  )
+
+  const importTasks = useCallback(
+    async (roomId: string, tasks: RoomBackupTask[]): Promise<MoveResult> => {
+      const result = await api.importRoom(roomId, tasks)
+      return settle(result, 'Could not import the backup.')
+    },
+    [settle],
+  )
+
+  const resetRoom = useCallback(
+    async (roomId: string): Promise<MoveResult> => {
+      const result = await api.resetRoom(roomId)
+      return settle(result, 'Could not reset the room.')
     },
     [settle],
   )
@@ -400,7 +496,12 @@ export function StoreProvider({
     async (_roomId: string, taskId: string): Promise<MoveResult> => {
       const result = await api.deleteTask(taskId)
       const settled = settle(result, 'Could not delete the task.')
-      if (settled.ok && result.undo) offerUndo(result.undo)
+      if (settled.ok && result.undo) {
+        offerUndo({
+          taskIds: [result.undo.taskId],
+          label: result.undo.title,
+        })
+      }
       return settled
     },
     [offerUndo, settle],
@@ -408,12 +509,21 @@ export function StoreProvider({
 
   const undoDelete = useCallback(async () => {
     if (!undo) return
-    const taskId = undo.taskId
+    const taskIds = undo.taskIds
     setUndo(null)
     if (undoTimer.current) window.clearTimeout(undoTimer.current)
-    const result = await api.restoreTask(taskId)
-    settle(result, 'The task could not be restored.')
-  }, [settle, undo])
+
+    let restored = 0
+    let failure = ''
+    for (const taskId of taskIds) {
+      const result = await api.restoreTask(taskId)
+      if (result.state) setState(result.state)
+      if (result.ok) restored += 1
+      else failure = result.error ?? 'The task could not be restored.'
+    }
+    if (restored) notify(`${restored} task${restored === 1 ? '' : 's'} restored`)
+    if (failure) notify(failure)
+  }, [notify, undo])
 
   const addComment = useCallback(
     async (taskId: string, body: string): Promise<MoveResult> => {
@@ -469,8 +579,13 @@ export function StoreProvider({
     joinRoom,
     removeRoom,
     addTask,
+    addTasks,
     updateTask,
     moveTask,
+    moveTaskTo,
+    deleteTasks,
+    importTasks,
+    resetRoom,
     submitWork,
     submitForApproval,
     requestRevision,

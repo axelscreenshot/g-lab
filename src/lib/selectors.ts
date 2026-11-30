@@ -1,5 +1,5 @@
 import type { Member, Priority, Room, Status, Task } from '../types'
-import { daysUntil, deadlineMoment, formatShort, todayIso } from './date'
+import { daysUntil, deadlineMoment, formatShort, isoDate, todayIso } from './date'
 
 export const COLOR_HEX: Record<string, string> = {
   'bg-teal-600': '#0d9488',
@@ -76,27 +76,36 @@ export function memberById(members: Member[], id: string): Member | undefined {
   return members.find((m) => m.id === id)
 }
 
+/**
+ * Workload is the total effort a member has been assigned, not the effort that
+ * happens to be unfinished. Completed tasks keep their points so finishing work
+ * never makes someone look less loaded than they were.
+ *
+ * Total and ideal are derived from the per-member rows, so they always match the
+ * bars: unassigned tasks count for nobody, and a shared task credits each of its
+ * assignees in full.
+ */
 export function workload(room: Room, members: Member[]) {
-  const open = openTasks(room)
-  const totalPoints = open.reduce((sum, t) => sum + t.points, 0)
+  const tasks = room.tasks
   const people = room.memberIds
     .map((id) => memberById(members, id))
     .filter((m): m is Member => Boolean(m))
+  const rows = people.map((member) => {
+    const points = tasks
+      .filter((t) => t.assignees.includes(member.id))
+      .reduce((sum, t) => sum + t.points, 0)
+    return { member, points }
+  })
+  const totalPoints = rows.reduce((sum, row) => sum + row.points, 0)
   const ideal = people.length ? totalPoints / people.length : 0
 
   return {
     ideal,
     totalPoints,
-    rows: people.map((member) => {
-      const points = open
-        .filter((t) => t.assignees.includes(member.id))
-        .reduce((sum, t) => sum + t.points, 0)
-      return {
-        member,
-        points,
-        share: totalPoints === 0 ? 0 : Math.round((points / totalPoints) * 100),
-      }
-    }),
+    rows: rows.map((row) => ({
+      ...row,
+      share: totalPoints === 0 ? 0 : Math.round((row.points / totalPoints) * 100),
+    })),
   }
 }
 
@@ -150,7 +159,7 @@ export function contribution(room: Room, members: Member[]) {
 export function completedToday(room: Room): number {
   const today = todayIso()
   return room.tasks.filter(
-    (t) => t.status === 'done' && t.completedAt && t.completedAt.slice(0, 10) === today,
+    (t) => t.status === 'done' && t.completedAt && isoDate(new Date(t.completedAt)) === today,
   ).length
 }
 
@@ -184,7 +193,9 @@ export function taskRecap(room: Room, members: Member[]): string {
   ]
 
   for (const bucket of order) {
-    const tasks = room.tasks.filter((t) => t.status === bucket.status)
+    const tasks = room.tasks
+      .filter((t) => t.status === bucket.status)
+      .sort((a, b) => a.due.localeCompare(b.due))
     for (const t of tasks) {
       const names = t.assignees
         .map((id) => memberById(members, id)?.name ?? id)

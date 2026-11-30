@@ -14,8 +14,8 @@ import {
   RefreshCw,
   RotateCcw,
   Send,
-  Sparkles,
   Trash2,
+  Upload,
   Users,
 } from 'lucide-react'
 import type { Category, Member, Priority, Room, Task } from './types'
@@ -29,6 +29,14 @@ import {
 import { addDays, dueTone, formatShort, formatLong } from './lib/date'
 import { copyText } from './lib/clipboard'
 import {
+  downloadTextFile,
+  parseCsvBackup,
+  parseRoomBackup,
+  roomBackupJson,
+  roomCsv,
+  safeFileSlug,
+} from './lib/backup'
+import {
   PRIORITY_META,
   STATUS_LABEL,
   STATUS_META,
@@ -37,7 +45,9 @@ import {
   roomProgress,
   taskRecap,
 } from './lib/selectors'
-import { AiPlaceholder, Avatar, Modal, ProgressBar } from './components/ui'
+import { Avatar, Modal, ProgressBar } from './components/ui'
+
+export { AiSplitModal } from './components/AiSplitModal'
 
 /* ------------------------------------------------------------------ rooms */
 
@@ -106,7 +116,7 @@ export function CreateRoomModal({
           />
         </label>
 
-        <div className="border border-slate-200 bg-slate-50 px-3 py-2.5 text-[10px] leading-relaxed text-slate-500">
+        <div className="border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs leading-relaxed text-slate-500">
           A unique room code is generated when the room is created. Share it with teammates to
           invite them.
         </div>
@@ -168,7 +178,7 @@ export function JoinRoomModal({
           />
         </label>
         {error && <p className="text-xs font-semibold text-rose-600">{error}</p>}
-        <p className="text-[10px] leading-relaxed text-slate-400">
+        <p className="text-xs leading-relaxed text-slate-400">
           Demo tip: the seeded rooms use <strong>GLAB-4KD1</strong>, <strong>GLAB-7QW3</strong> and{' '}
           <strong>GLAB-2NPL</strong> if you sign in with a different account.
         </p>
@@ -182,9 +192,14 @@ export function JoinRoomModal({
 const CATEGORIES: Category[] = ['DOCS', 'CODE', 'DESIGN', 'SLIDES', 'OTHER']
 const PRIORITIES: Priority[] = ['high', 'med', 'low']
 
-export function AddTaskModal({ room, onClose }: { room: Room; onClose: () => void }) {
+export function AddTaskModal({
+  room,
+  onClose,
+}: {
+  room: Room
+  onClose: () => void
+}) {
   const { addTask, state } = useStore()
-  const [tab, setTab] = useState<'manual' | 'ai'>('manual')
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
   const [priority, setPriority] = useState<Priority>('med')
@@ -254,58 +269,26 @@ export function AddTaskModal({ room, onClose }: { room: Room; onClose: () => voi
   return (
     <Modal
       title="Add a new to-do"
-      subtitle="Create tasks manually or let mock AI suggest a complete task list."
+      subtitle="Create a task for your project room."
       onClose={onClose}
       footer={
-        tab === 'manual' ? (
-          <>
-            <button type="button" onClick={onClose} className="secondary-btn">
-              Cancel
-            </button>
-            <button
-              type="submit"
-              form="add-task-form"
-              disabled={!title.trim() || busy}
-              className="primary-btn"
-            >
-              <ArrowRight size={14} />
-              {busy ? 'Adding…' : 'Add to board'}
-            </button>
-          </>
-        ) : (
+        <>
           <button type="button" onClick={onClose} className="secondary-btn">
-            Close
+            Cancel
           </button>
-        )
+          <button
+            type="submit"
+            form="add-task-form"
+            disabled={!title.trim() || busy}
+            className="primary-btn"
+          >
+            <ArrowRight size={14} />
+            {busy ? 'Adding…' : 'Add to board'}
+          </button>
+        </>
       }
     >
-      <div className="-mt-1 mb-4 flex border-b border-slate-200">
-        <button
-          type="button"
-          onClick={() => setTab('manual')}
-          className={`border border-b-0 px-4 py-2 text-[10px] font-bold ${
-            tab === 'manual'
-              ? 'border-teal-200 bg-teal-50 text-teal-700'
-              : 'border-transparent text-slate-400'
-          }`}
-        >
-          Manual task
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('ai')}
-          className={`border border-b-0 px-4 py-2 text-[10px] font-bold ${
-            tab === 'ai'
-              ? 'border-teal-200 bg-teal-50 text-teal-700'
-              : 'border-transparent text-slate-400'
-          }`}
-        >
-          AI task ideas
-        </button>
-      </div>
-
-      {tab === 'manual' ? (
-        <form id="add-task-form" className="space-y-4" onSubmit={handleSubmit}>
+      <form id="add-task-form" className="space-y-4" onSubmit={handleSubmit}>
           <label className="field-label">
             To-do title
             <input
@@ -395,7 +378,7 @@ export function AddTaskModal({ room, onClose }: { room: Room; onClose: () => voi
                     key={member.id}
                     type="button"
                     onClick={() => toggleAssignee(member.id)}
-                    className={`flex items-center gap-1.5 border px-2 py-1 text-[10px] font-semibold transition ${
+                    className={`flex items-center gap-1.5 border px-2 py-1 text-xs font-semibold transition ${
                       selected
                         ? 'border-teal-300 bg-teal-50 text-teal-700'
                         : 'border-slate-200 bg-white text-slate-500 hover:border-slate-300'
@@ -407,7 +390,7 @@ export function AddTaskModal({ room, onClose }: { room: Room; onClose: () => voi
                 )
               })}
             </div>
-            <p className="mt-1.5 text-[10px] text-slate-400">
+            <p className="mt-1.5 text-xs text-slate-400">
               Leave empty to assign the task to yourself.
             </p>
           </div>
@@ -431,7 +414,7 @@ export function AddTaskModal({ room, onClose }: { room: Room; onClose: () => voi
                   <button
                     type="button"
                     onClick={clearAttachment}
-                    className="text-[10px] font-bold text-rose-600 transition hover:text-rose-700"
+                    className="text-xs font-bold text-rose-600 transition hover:text-rose-700"
                   >
                     Remove
                   </button>
@@ -445,174 +428,19 @@ export function AddTaskModal({ room, onClose }: { room: Room; onClose: () => voi
               </label>
             )}
             {attachmentError && (
-              <p className="mt-1.5 text-[10px] font-semibold text-rose-600">{attachmentError}</p>
+              <p className="mt-1.5 text-xs font-semibold text-rose-600">{attachmentError}</p>
             )}
-            <p className="mt-1.5 text-[10px] text-slate-400">
+            <p className="mt-1.5 text-xs text-slate-400">
               Files up to 8 MB are uploaded to the project server.
             </p>
           </div>
 
           {error && <p className="text-xs font-semibold text-rose-600">{error}</p>}
 
-          <p className="border border-slate-200 bg-slate-50 px-3 py-2 text-[10px] text-slate-500">
+          <p className="border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500">
             Added to To-do · Due {formatShort(due)} · {points} pts · 23:59 WIB
           </p>
-        </form>
-      ) : (
-        <div className="space-y-4">
-          <AiPlaceholder
-            title="AI task generation is not connected yet"
-            description="This tab will turn meeting notes into a To-do list once an AI provider is connected. Nothing is generated in this build."
-            bullet="Placeholder feature — use the Manual task tab to add work right now."
-          />
-          <div className="space-y-3 opacity-60">
-            <label className="field-label">
-              Member notes
-              <textarea
-                className="field min-h-[70px]"
-                disabled
-                placeholder="Paste meeting notes, chat messages or requirements…"
-              />
-            </label>
-            <label className="field-label">
-              How many tasks?
-              <select className="field" disabled defaultValue="3">
-                <option value="3">3 tasks</option>
-                <option value="4">4 tasks</option>
-                <option value="5">5 tasks</option>
-              </select>
-            </label>
-            <button type="button" disabled className="primary-btn w-full">
-              <Sparkles size={14} />
-              Generate with AI
-            </button>
-          </div>
-        </div>
-      )}
-    </Modal>
-  )
-}
-
-export function AiSplitModal({ room, onClose }: { room: Room; onClose: () => void }) {
-  const { state } = useStore()
-  const todo = room.tasks.filter((task) => task.status === 'todo')
-
-  return (
-    <Modal
-      title="AI-Assisted Task Split"
-      subtitle="Mock AI balances skill fit, availability, and current workload."
-      onClose={onClose}
-      width="xl"
-      bodyClassName="px-0 py-0"
-      footer={
-        <>
-          <button type="button" onClick={onClose} className="secondary-btn">
-            Cancel
-          </button>
-          <button type="button" disabled className="primary-btn">
-            <Sparkles size={14} />
-            Distribute tasks
-          </button>
-        </>
-      }
-    >
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-teal-100 bg-teal-50/60 px-5 py-4">
-        <div className="flex items-center gap-2.5">
-          <span className="grid size-9 place-items-center bg-white text-teal-600 shadow-sm">
-            <Sparkles size={16} />
-          </span>
-          <div>
-            <p className="text-xs font-bold text-slate-900">G-Lab Intelligence</p>
-            <p className="text-[8px] font-bold uppercase tracking-[.14em] text-slate-400">
-              Fairness-aware planning engine
-            </p>
-          </div>
-        </div>
-        <span className="border border-slate-300 bg-white px-2 py-1 text-[9px] font-bold uppercase tracking-[.1em] text-slate-500">
-          Not connected
-        </span>
-      </div>
-
-      <div className="flex items-center gap-2 border-b border-slate-100 px-5 py-3">
-        {['Add context', 'Review split', 'Confirm'].map((step, index) => (
-          <div key={step} className="flex flex-1 items-center gap-2">
-            <span
-              className={`grid size-5 shrink-0 place-items-center text-[9px] font-bold ${
-                index === 0 ? 'bg-teal-600 text-white' : 'bg-slate-100 text-slate-400'
-              }`}
-            >
-              {index + 1}
-            </span>
-            <span
-              className={`text-[10px] font-semibold ${
-                index === 0 ? 'text-slate-700' : 'text-slate-400'
-              }`}
-            >
-              {step}
-            </span>
-            {index < 2 && <span className="hidden flex-1 border-t border-slate-200 sm:block" />}
-          </div>
-        ))}
-      </div>
-
-      <div className="px-5 py-4">
-        <div className="flex items-center justify-between">
-          <p className="text-[10px] font-bold uppercase tracking-[.12em] text-slate-400">
-            Available To-do tasks
-          </p>
-          <span className="text-[10px] font-semibold text-slate-400">{todo.length} selected</span>
-        </div>
-
-        <div className="mt-2 space-y-1.5">
-          {todo.map((task) => {
-            const assignee = memberById(state.members, task.assignees[0] ?? '')
-            return (
-              <div
-                key={task.id}
-                className="flex items-center gap-2 border border-slate-200 bg-white px-3 py-2 opacity-70"
-              >
-                <span className="grid size-3.5 place-items-center bg-teal-600 text-white">
-                  <Check size={9} />
-                </span>
-                <span className="flex-1 truncate text-[11px] font-semibold text-slate-700">
-                  {task.title}
-                </span>
-                <span className="text-[9px] text-slate-400">Current: {assignee?.name ?? '—'}</span>
-                <span className="flex items-center gap-1 text-[9px] text-slate-400">
-                  <Calendar size={9} />
-                  {formatShort(task.due)}
-                </span>
-              </div>
-            )
-          })}
-          {todo.length === 0 && (
-            <p className="border border-dashed border-slate-300 px-3 py-4 text-center text-[10px] text-slate-400">
-              No To-do tasks in this room yet.
-            </p>
-          )}
-        </div>
-
-        <div className="mt-4">
-          <label className="field-label">
-            Member notes
-            <textarea
-              className="field min-h-[70px] opacity-60"
-              disabled
-              defaultValue={
-                'Yosua — strong in slides and visual storytelling\nRafael — available after Wednesday\nIhsan — owns the technical implementation'
-              }
-            />
-          </label>
-        </div>
-
-        <div className="mt-4">
-          <AiPlaceholder
-            title="The distribution engine is a placeholder"
-            description="This dialog keeps the product flow visible, but no AI provider is connected yet. Task assignments cannot be generated or applied in this build."
-            bullet="When an AI integration is added, this step will propose a balanced split and update the board."
-          />
-        </div>
-      </div>
+      </form>
     </Modal>
   )
 }
@@ -658,7 +486,7 @@ export function RecapModal({ room, onClose }: { room: Room; onClose: () => void 
         </span>
         <div>
           <p className="text-[11px] font-bold text-emerald-900">Smart summary ready</p>
-          <p className="text-[10px] text-emerald-700">
+          <p className="text-xs text-emerald-700">
             {room.tasks.filter((task) => task.status !== 'done').length} incomplete tasks ·{' '}
             {progress.done} done · sorted by status and deadline
           </p>
@@ -671,7 +499,7 @@ export function RecapModal({ room, onClose }: { room: Room; onClose: () => void 
 
       <div className="mt-3">
         <ProgressBar value={progress.pct} barClassName="bg-emerald-500" />
-        <p className="mt-1.5 text-[10px] text-slate-400">
+        <p className="mt-1.5 text-xs text-slate-400">
           Recap generated from the live board · {formatLong(room.deadline)} deadline
         </p>
       </div>
@@ -710,31 +538,31 @@ export function MembersModal({ room, onClose }: { room: Room; onClose: () => voi
                 <p className="flex items-center gap-1.5 truncate text-[11px] font-bold text-slate-800">
                   {member.name}
                   {member.id === currentUser?.id && (
-                    <span className="bg-teal-50 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-[.1em] text-teal-700">
+                    <span className="bg-teal-50 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-[.1em] text-teal-700">
                       You
                     </span>
                   )}
                   {room.ownerId === member.id && (
-                    <span className="bg-slate-100 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-[.1em] text-slate-500">
+                    <span className="bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-[.1em] text-slate-500">
                       Leader
                     </span>
                   )}
                 </p>
-                <p className="truncate text-[10px] text-slate-400">{member.role}</p>
+                <p className="truncate text-xs text-slate-400">{member.role}</p>
               </div>
               <div className="text-right">
-                <p className="flex items-center gap-1 text-[9px] font-bold text-emerald-600">
+                <p className="flex items-center gap-1 text-[11px] font-bold text-emerald-600">
                   <span className="size-1.5 bg-emerald-500" />
                   Active
                 </p>
-                <p className="mt-0.5 text-[9px] text-slate-400">{share?.pct ?? 0}% of done</p>
+                <p className="mt-0.5 text-[11px] text-slate-400">{share?.pct ?? 0}% of done</p>
               </div>
             </li>
           )
         })}
       </ul>
 
-      <div className="mt-4 flex items-center gap-2 border border-slate-200 bg-slate-50 px-3 py-2.5 text-[10px] text-slate-500">
+      <div className="mt-4 flex items-center gap-2 border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-500">
         <Users size={13} />
         Share code <strong className="font-bold tracking-[.08em] text-slate-700">{room.code}</strong>{' '}
         to invite teammates.
@@ -889,7 +717,7 @@ export function TaskDetailModal({
         <form id="request-revision-form" className="space-y-4" onSubmit={handleRevisionSubmit}>
           <div className="border border-slate-200 bg-slate-50 px-3 py-2.5">
             <p className="text-[11px] font-bold text-slate-800">{task.title}</p>
-            <p className="mt-0.5 text-[10px] text-slate-500">
+            <p className="mt-0.5 text-xs text-slate-500">
               {assignees.length > 0
                 ? `Assigned to ${assignees.map((member) => member.name).join(', ')}`
                 : 'No assignee'}
@@ -909,10 +737,10 @@ export function TaskDetailModal({
           </label>
 
           {revisionError && (
-            <p className="text-[10px] font-semibold text-rose-600">{revisionError}</p>
+            <p className="text-xs font-semibold text-rose-600">{revisionError}</p>
           )}
 
-          <p className="border border-amber-100 bg-amber-50 px-3 py-2 text-[10px] leading-relaxed text-amber-700">
+          <p className="border border-amber-100 bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-700">
             The task will move back to In progress. Submitted files stay attached so the
             assignee can keep working.
           </p>
@@ -924,8 +752,8 @@ export function TaskDetailModal({
   if (confirmingDelete) {
     return (
       <Modal
-        title="Delete this to-do?"
-        subtitle="This action cannot be undone."
+        title="Delete this task?"
+        subtitle="Undo is available for 10 minutes."
         width="md"
         onClose={() => setConfirmingDelete(false)}
         footer={
@@ -946,7 +774,7 @@ export function TaskDetailModal({
               className="flex items-center gap-1.5 bg-rose-600 px-3.5 py-2 text-[11px] font-bold text-white transition hover:bg-rose-700"
             >
               <Trash2 size={13} />
-              Delete to-do
+              Delete task
             </button>
           </>
         }
@@ -1039,15 +867,15 @@ export function TaskDetailModal({
       }
     >
       <div className="flex flex-wrap items-center gap-2">
-        <span className="bg-slate-100 px-2 py-1 text-[9px] font-bold tracking-[.08em] text-slate-500">
+        <span className="bg-slate-100 px-2 py-1 text-[11px] font-bold tracking-[.08em] text-slate-500">
           {task.category}
         </span>
-        <span className={`flex items-center gap-1 text-[9px] font-bold ${priority.text}`}>
+        <span className={`flex items-center gap-1 text-[11px] font-bold ${priority.text}`}>
           <span className={`size-1.5 ${priority.dot}`} />
           {priority.label}
         </span>
         <span
-          className={`flex items-center gap-1 border px-2 py-1 text-[9px] font-bold ${
+          className={`flex items-center gap-1 border px-2 py-1 text-[11px] font-bold ${
             done
               ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
               : approval
@@ -1075,7 +903,7 @@ export function TaskDetailModal({
       </div>
 
       <div className="mt-5">
-        <p className="text-[9px] font-bold uppercase tracking-[.12em] text-slate-400">Description</p>
+        <p className="text-[11px] font-bold uppercase tracking-[.12em] text-slate-400">Description</p>
         {task.description ? (
           <p className="mt-2 whitespace-pre-wrap break-words border border-slate-200 bg-slate-50 p-3 text-[12px] leading-relaxed text-slate-700">
             {task.description}
@@ -1090,10 +918,10 @@ export function TaskDetailModal({
       {revisions.length > 0 && (
         <div className="mt-5">
           <div className="flex items-center justify-between">
-            <p className="text-[9px] font-bold uppercase tracking-[.12em] text-slate-400">
+            <p className="text-[11px] font-bold uppercase tracking-[.12em] text-slate-400">
               Revision history
             </p>
-            <span className="flex items-center gap-1 text-[9px] font-semibold text-slate-400">
+            <span className="flex items-center gap-1 text-[11px] font-semibold text-slate-400">
               <History size={10} />
               {revisions.length} note{revisions.length === 1 ? '' : 's'}
             </span>
@@ -1105,10 +933,10 @@ export function TaskDetailModal({
                 className="border border-amber-200 bg-amber-50 p-3"
               >
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="bg-amber-200/70 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-[.08em] text-amber-800">
+                  <span className="bg-amber-200/70 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-[.08em] text-amber-800">
                     {index === 0 ? 'Latest' : `Round ${revisions.length - index}`}
                   </span>
-                  <span className="text-[9px] font-semibold text-amber-700">
+                  <span className="text-[11px] font-semibold text-amber-700">
                     {memberById(members, entry.by)?.name ?? 'Project Leader'} ·{' '}
                     {new Date(entry.at).toLocaleString('en-US', {
                       month: 'short',
@@ -1129,7 +957,7 @@ export function TaskDetailModal({
 
       {task.attachment && (
         <div className="mt-5">
-          <p className="text-[9px] font-bold uppercase tracking-[.12em] text-slate-400">
+          <p className="text-[11px] font-bold uppercase tracking-[.12em] text-slate-400">
             Attachment
           </p>
           {task.attachment.type.startsWith('image/') ? (
@@ -1149,7 +977,7 @@ export function TaskDetailModal({
               {task.attachment.name}
             </a>
           )}
-          <p className="mt-1.5 flex items-center gap-1.5 text-[10px] text-slate-400">
+          <p className="mt-1.5 flex items-center gap-1.5 text-xs text-slate-400">
             <Paperclip size={10} />
             {task.attachment.name}
           </p>
@@ -1159,11 +987,11 @@ export function TaskDetailModal({
       {(canSubmit || submissions.length > 0) && (
         <div className="mt-5">
           <div className="flex items-center justify-between">
-            <p className="text-[9px] font-bold uppercase tracking-[.12em] text-slate-400">
+            <p className="text-[11px] font-bold uppercase tracking-[.12em] text-slate-400">
               {approval ? 'Submitted for approval' : 'Submission history'}
             </p>
             {submissions.length > 0 && (
-              <span className="text-[9px] font-semibold text-emerald-600">
+              <span className="text-[11px] font-semibold text-emerald-600">
                 {submissions.length} file{submissions.length > 1 ? 's' : ''}
               </span>
             )}
@@ -1187,7 +1015,7 @@ export function TaskDetailModal({
                   <div className="flex items-center gap-2">
                     <span
                       title={`Version ${index + 1}`}
-                      className="shrink-0 bg-teal-100 px-1.5 py-0.5 text-[8px] font-bold text-teal-700"
+                      className="shrink-0 bg-teal-100 px-1.5 py-0.5 text-[10px] font-bold text-teal-700"
                     >
                       v{index + 1}
                     </span>
@@ -1196,13 +1024,13 @@ export function TaskDetailModal({
                     <span className="min-w-0 flex-1 truncate text-[11px] font-semibold text-slate-600">
                       {submission.name}
                     </span>
-                    <span className="text-[8px] font-bold uppercase text-teal-600">
+                    <span className="text-[10px] font-bold uppercase text-teal-600">
                       {submission.type.split('/').pop() || 'file'}
                     </span>
                     <a
                       href={submission.url}
                       download={submission.name}
-                      className="flex shrink-0 items-center gap-1 border border-teal-200 bg-white px-2 py-1 text-[9px] font-bold text-teal-700 transition hover:bg-teal-50"
+                      className="flex shrink-0 items-center gap-1 border border-teal-200 bg-white px-2 py-1 text-[11px] font-bold text-teal-700 transition hover:bg-teal-50"
                     >
                       <Download size={10} />
                       Download
@@ -1219,14 +1047,14 @@ export function TaskDetailModal({
                             type="button"
                             onClick={() => void handleRemoveSubmission(submission.id)}
                             disabled={removingFileId === submission.id}
-                            className="bg-rose-600 px-2 py-1 text-[9px] font-bold text-white transition hover:bg-rose-700"
+                            className="bg-rose-600 px-2 py-1 text-[11px] font-bold text-white transition hover:bg-rose-700"
                           >
                             {removingFileId === submission.id ? 'Removing…' : 'Remove'}
                           </button>
                           <button
                             type="button"
                             onClick={() => setConfirmingFileId(null)}
-                            className="border border-slate-200 bg-white px-2 py-1 text-[9px] font-bold text-slate-500 transition hover:bg-slate-50"
+                            className="border border-slate-200 bg-white px-2 py-1 text-[11px] font-bold text-slate-500 transition hover:bg-slate-50"
                           >
                             Cancel
                           </button>
@@ -1243,7 +1071,7 @@ export function TaskDetailModal({
                         </button>
                       ))}
                   </div>
-                  <p className="mt-1.5 text-[9px] text-slate-400">
+                  <p className="mt-1.5 text-[11px] text-slate-400">
                     {member?.name ?? 'Member'} ·{' '}
                     {new Date(submission.at).toLocaleString('en-US', {
                       month: 'short',
@@ -1272,14 +1100,14 @@ export function TaskDetailModal({
             )}
 
             {canSubmit && (
-              <p className="text-[10px] leading-relaxed text-slate-400">
+              <p className="text-xs leading-relaxed text-slate-400">
                 Files up to 8 MB are uploaded to the project server so every member can review
                 them.
               </p>
             )}
 
             {uploadError && (
-              <p className="text-[10px] font-semibold text-rose-600">{uploadError}</p>
+              <p className="text-xs font-semibold text-rose-600">{uploadError}</p>
             )}
           </div>
         </div>
@@ -1287,10 +1115,10 @@ export function TaskDetailModal({
 
       <div className="mt-5">
         <div className="flex items-center justify-between">
-          <p className="text-[9px] font-bold uppercase tracking-[.12em] text-slate-400">
+          <p className="text-[11px] font-bold uppercase tracking-[.12em] text-slate-400">
             Discussion
           </p>
-          <span className="flex items-center gap-1 text-[9px] font-semibold text-slate-400">
+          <span className="flex items-center gap-1 text-[11px] font-semibold text-slate-400">
             <MessageSquare size={10} />
             {comments.length}
           </span>
@@ -1303,10 +1131,10 @@ export function TaskDetailModal({
               <div key={comment.id} className="border border-slate-200 bg-white p-3">
                 <div className="flex items-center gap-2">
                   {author && <Avatar member={author} size="sm" />}
-                  <span className="text-[10px] font-bold text-slate-700">
+                  <span className="text-xs font-bold text-slate-700">
                     {author?.name ?? 'Member'}
                   </span>
-                  <span className="text-[9px] text-slate-400">
+                  <span className="text-[11px] text-slate-400">
                     {new Date(comment.at).toLocaleString('en-US', {
                       month: 'short',
                       day: 'numeric',
@@ -1357,19 +1185,19 @@ export function TaskDetailModal({
           </button>
         </form>
         {commentError && (
-          <p className="mt-1 text-[10px] font-semibold text-rose-600">{commentError}</p>
+          <p className="mt-1 text-xs font-semibold text-rose-600">{commentError}</p>
         )}
       </div>
 
       <div className="mt-5">
-        <p className="text-[9px] font-bold uppercase tracking-[.12em] text-slate-400">
+        <p className="text-[11px] font-bold uppercase tracking-[.12em] text-slate-400">
           Assigned to
         </p>
         <div className="mt-2 flex flex-wrap gap-1.5">
           {assignees.map((member) => (
             <span
               key={member.id}
-              className="flex items-center gap-1.5 border border-slate-200 py-1 pl-1 pr-2.5 text-[10px] font-semibold text-slate-600"
+              className="flex items-center gap-1.5 border border-slate-200 py-1 pl-1 pr-2.5 text-xs font-semibold text-slate-600"
             >
               <Avatar member={member} size="sm" />
               {member.name}
@@ -1558,7 +1386,7 @@ export function EditTaskModal({
                     key={member.id}
                     type="button"
                     onClick={() => toggleAssignee(member.id)}
-                    className={`flex items-center gap-1.5 border px-2 py-1 text-[10px] font-semibold transition ${
+                    className={`flex items-center gap-1.5 border px-2 py-1 text-xs font-semibold transition ${
                       selected
                         ? 'border-teal-300 bg-teal-50 text-teal-700'
                         : 'border-slate-200 bg-white text-slate-500 hover:border-slate-300'
@@ -1570,8 +1398,8 @@ export function EditTaskModal({
                 )
               })}
             </div>
-            <p className="mt-1.5 text-[10px] text-slate-400">
-              Assignees can edit the task and attach their work.
+            <p className="mt-1.5 text-xs text-slate-400">
+              Only the project leader can change task details and assignees.
             </p>
           </div>
         )}
@@ -1605,7 +1433,7 @@ export function TasksModal({ room, onClose }: { room: Room; onClose: () => void 
             <div key={column.id}>
               <div className="flex items-center gap-1.5">
                 <span className={`size-1.5 ${column.dot}`} />
-                <p className="text-[10px] font-bold uppercase tracking-[.12em] text-slate-500">
+                <p className="text-xs font-bold uppercase tracking-[.12em] text-slate-500">
                   {column.label} · {tasks.length}
                 </p>
               </div>
@@ -1617,8 +1445,8 @@ export function TasksModal({ room, onClose }: { room: Room; onClose: () => void 
                       <span className="min-w-0 flex-1 truncate text-[11px] font-semibold text-slate-700">
                         {task.title}
                       </span>
-                      <span className="text-[9px] text-slate-400">{assignee?.name ?? '—'}</span>
-                      <span className="flex w-16 items-center justify-end gap-1 text-[9px] text-slate-400">
+                      <span className="text-[11px] text-slate-400">{assignee?.name ?? '—'}</span>
+                      <span className="flex w-16 items-center justify-end gap-1 text-[11px] text-slate-400">
                         <Calendar size={9} />
                         {formatShort(task.due)}
                       </span>
@@ -1626,13 +1454,213 @@ export function TasksModal({ room, onClose }: { room: Room; onClose: () => void 
                   )
                 })}
                 {tasks.length === 0 && (
-                  <li className="px-3 py-3 text-[10px] text-slate-400">No tasks.</li>
+                  <li className="px-3 py-3 text-xs text-slate-400">No tasks.</li>
                 )}
               </ul>
             </div>
           )
         })}
       </div>
+    </Modal>
+  )
+}
+
+export function DataModal({
+  room,
+  isLeader,
+  onClose,
+}: {
+  room: Room
+  isLeader: boolean
+  onClose: () => void
+}) {
+  const { state, importTasks, resetRoom } = useStore()
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [confirmReset, setConfirmReset] = useState(false)
+
+  function exportJson() {
+    downloadTextFile(
+      `${safeFileSlug(room.title)}-backup.json`,
+      roomBackupJson(room, state.members),
+      'application/json',
+    )
+    setNotice('JSON backup downloaded.')
+    setError('')
+  }
+
+  function exportCsv() {
+    downloadTextFile(
+      `${safeFileSlug(room.title)}-tasks.csv`,
+      roomCsv(room, state.members),
+      'text/csv;charset=utf-8',
+    )
+    setNotice('CSV export downloaded.')
+    setError('')
+  }
+
+  async function handleImport(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    if (file.size > 2 * 1024 * 1024) {
+      setError('Pick a backup smaller than 2 MB.')
+      return
+    }
+    const raw = await file.text()
+    const isCsv = file.name.toLowerCase().endsWith('.csv') || !raw.trimStart().startsWith('{')
+    const parsed = isCsv ? parseCsvBackup(raw) : parseRoomBackup(raw)
+    if (!parsed.ok) {
+      setError(parsed.error)
+      setNotice('')
+      return
+    }
+    if (!parsed.tasks.length) {
+      setError('That backup has no tasks.')
+      setNotice('')
+      return
+    }
+
+    setBusy(true)
+    setError('')
+    setNotice('')
+    const result = await importTasks(room.id, parsed.tasks)
+    setBusy(false)
+    if (!result.ok) {
+      setError(result.error ?? 'Could not import the backup.')
+      return
+    }
+    setNotice(`${parsed.tasks.length} task${parsed.tasks.length === 1 ? '' : 's'} imported.`)
+  }
+
+  async function handleReset() {
+    setBusy(true)
+    setError('')
+    const result = await resetRoom(room.id)
+    setBusy(false)
+    setConfirmReset(false)
+    if (!result.ok) {
+      setError(result.error ?? 'Could not reset the room.')
+      return
+    }
+    setNotice('Room data cleared.')
+  }
+
+  return (
+    <Modal
+      title="Data & backup"
+      subtitle={`Export, restore or reset the board in ${room.title}.`}
+      onClose={onClose}
+      width="lg"
+      footer={
+        <button type="button" onClick={onClose} className="secondary-btn">
+          Close
+        </button>
+      }
+    >
+      <div className="space-y-4">
+        <section className="border border-slate-200 p-4">
+          <p className="text-xs font-bold text-slate-800">Export this room</p>
+          <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+            JSON keeps tasks, assignees, comments and revision notes so you can move the board to
+            another device. CSV opens in a spreadsheet. Uploaded files are not part of either
+            export.
+          </p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button type="button" onClick={exportJson} className="primary-btn">
+              <Download size={13} /> Download JSON
+            </button>
+            <button type="button" onClick={exportCsv} className="secondary-btn">
+              <Download size={13} /> Download CSV
+            </button>
+          </div>
+        </section>
+
+        <section className="border border-slate-200 p-4">
+          <p className="text-xs font-bold text-slate-800">Import a JSON or CSV backup</p>
+          <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+            Tasks are added to this room and assigned to members with matching names. Importing
+            does not replace the existing board.
+          </p>
+          {isLeader ? (
+            <label className="mt-3 inline-flex cursor-pointer items-center gap-2 border border-dashed border-teal-300 bg-teal-50 px-3 py-2 text-[11px] font-bold text-teal-700 transition hover:bg-teal-100">
+              <Upload size={13} />
+              {busy ? 'Working…' : 'Choose backup file'}
+              <input
+                type="file"
+                accept="application/json,.json,text/csv,.csv"
+                className="sr-only"
+                onChange={(event) => void handleImport(event)}
+                disabled={busy}
+              />
+            </label>
+          ) : (
+            <p className="mt-3 border border-slate-100 bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
+              Only the project leader can import a backup.
+            </p>
+          )}
+        </section>
+
+        <section className="border border-rose-200 bg-rose-50/40 p-4">
+          <p className="text-xs font-bold text-rose-700">Reset demo data</p>
+          <p className="mt-1 text-[11px] leading-relaxed text-rose-700/80">
+            Deletes every task, submission and comment in this room. Members and the room code stay
+            the same. Download a JSON backup first if you might need the data again.
+          </p>
+          {isLeader ? (
+            <button
+              type="button"
+              onClick={() => setConfirmReset(true)}
+              disabled={busy || room.tasks.length === 0}
+              className="mt-3 flex items-center gap-1.5 bg-rose-600 px-3 py-2 text-[11px] font-bold text-white transition hover:bg-rose-700 disabled:bg-rose-200"
+            >
+              <Trash2 size={13} />
+              Reset room data
+            </button>
+          ) : (
+            <p className="mt-3 text-[11px] font-semibold text-rose-700/70">
+              Only the project leader can reset the room.
+            </p>
+          )}
+        </section>
+
+        {notice && <p className="text-[11px] font-semibold text-emerald-700">{notice}</p>}
+        {error && <p className="text-[11px] font-semibold text-rose-600">{error}</p>}
+      </div>
+
+      {confirmReset && (
+        <Modal
+          title="Reset this room?"
+          subtitle={`${room.tasks.length} tasks will be removed`}
+          width="md"
+          onClose={() => setConfirmReset(false)}
+          footer={
+            <>
+              <button
+                type="button"
+                onClick={() => setConfirmReset(false)}
+                className="secondary-btn"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleReset()}
+                disabled={busy}
+                className="bg-rose-600 px-3.5 py-2 text-xs font-bold text-white transition hover:bg-rose-700 disabled:bg-rose-300"
+              >
+                {busy ? 'Resetting…' : 'Reset room'}
+              </button>
+            </>
+          }
+        >
+          <p className="text-[11px] leading-relaxed text-slate-600">
+            This cannot be undone from the app. Export a JSON backup first if the board contains
+            work you need.
+          </p>
+        </Modal>
+      )}
     </Modal>
   )
 }
@@ -1671,8 +1699,8 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
         <Avatar member={currentUser} size="xl" />
         <div className="min-w-0">
           <p className="truncate text-sm font-extrabold text-slate-900">{currentUser.name}</p>
-          <p className="truncate text-[10px] text-slate-400">{account?.email}</p>
-          <p className="mt-1 text-[9px] font-bold uppercase tracking-[.12em] text-teal-700">
+          <p className="truncate text-xs text-slate-400">{account?.email}</p>
+          <p className="mt-1 text-[11px] font-bold uppercase tracking-[.12em] text-teal-700">
             {currentUser.role}
           </p>
         </div>
@@ -1680,15 +1708,15 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
 
       <dl className="mt-4 divide-y divide-slate-100 border border-slate-200">
         <div className="flex items-center justify-between px-4 py-2.5">
-          <dt className="text-[10px] text-slate-400">Username</dt>
+          <dt className="text-xs text-slate-400">Username</dt>
           <dd className="text-[11px] font-semibold text-slate-700">{account?.username}</dd>
         </div>
         <div className="flex items-center justify-between px-4 py-2.5">
-          <dt className="text-[10px] text-slate-400">Active rooms</dt>
+          <dt className="text-xs text-slate-400">Active rooms</dt>
           <dd className="text-[11px] font-semibold text-slate-700">{rooms.length}</dd>
         </div>
         <div className="flex items-center justify-between px-4 py-2.5">
-          <dt className="text-[10px] text-slate-400">Storage</dt>
+          <dt className="text-xs text-slate-400">Storage</dt>
           <dd className="text-[11px] font-semibold text-slate-700">Project server</dd>
         </div>
       </dl>
@@ -1705,7 +1733,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
         Copy my room codes
       </button>
 
-      <p className="mt-3 text-[10px] leading-relaxed text-slate-400">
+      <p className="mt-3 text-xs leading-relaxed text-slate-400">
         Rooms, tasks and files are saved on the project server, so everyone in a room sees the
         same board. Password recovery uses a one-time code shown in the server console.
       </p>

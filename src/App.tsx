@@ -14,6 +14,7 @@ import {
   AddTaskModal,
   AiSplitModal,
   CreateRoomModal,
+  DataModal,
   JoinRoomModal,
   MembersModal,
   RecapModal,
@@ -31,6 +32,7 @@ type ModalName =
   | 'tasks'
   | 'settings'
   | 'inbox'
+  | 'data'
 
 export default function App() {
   const { state, currentUser, toast, signOut, notify, removeRoom, undo, undoDelete } = useStore()
@@ -115,7 +117,6 @@ export default function App() {
         <Sidebar
           page={page}
           rooms={rooms}
-          members={state.members}
           currentUser={currentUser}
           currentRoomId={currentRoomId}
           onNavigate={navigate}
@@ -159,8 +160,8 @@ export default function App() {
                 onAddTask={() => setModal('addTask')}
                 onAiSplit={() => setModal('ai')}
                 onRecap={() => setModal('recap')}
-                onMembers={() => setModal('members')}
                 onTasks={() => setModal('tasks')}
+                onData={() => setModal('data')}
               />
             )}
 
@@ -203,7 +204,10 @@ export default function App() {
       )}
 
       {modal === 'addTask' && room && (
-        <AddTaskModal room={room} onClose={() => setModal(null)} />
+        <AddTaskModal
+          room={room}
+          onClose={() => setModal(null)}
+        />
       )}
 
       {modal === 'ai' && room && <AiSplitModal room={room} onClose={() => setModal(null)} />}
@@ -217,6 +221,14 @@ export default function App() {
       {modal === 'tasks' && room && <TasksModal room={room} onClose={() => setModal(null)} />}
 
       {modal === 'settings' && <SettingsModal onClose={() => setModal(null)} />}
+
+      {modal === 'data' && room && (
+        <DataModal
+          room={room}
+          isLeader={room.ownerId === currentUser.id}
+          onClose={() => setModal(null)}
+        />
+      )}
 
       {modal === 'inbox' && (
         <NotificationsModal
@@ -251,14 +263,14 @@ export default function App() {
         </ConfirmDialog>
       )}
 
-      {undo && (
-        <div className="fixed bottom-32 left-1/2 z-[70] flex -translate-x-1/2 items-center gap-3 whitespace-nowrap border border-slate-800 bg-slate-900 px-4 py-2.5 text-[11px] font-semibold text-white shadow-2xl lg:bottom-16">
+      {undo && !modal && !confirmRoom && (
+        <div className="fixed bottom-32 left-1/2 z-[45] flex -translate-x-1/2 items-center gap-3 whitespace-nowrap border border-slate-800 bg-slate-900 px-4 py-2.5 text-[11px] font-semibold text-white shadow-2xl lg:bottom-16">
           <Trash2 size={13} />
-          <span className="max-w-[42vw] truncate">{undo.title} deleted</span>
+          <span className="max-w-[42vw] truncate">{undo.label} deleted</span>
           <button
             type="button"
             onClick={() => void undoDelete()}
-            className="flex items-center gap-1 bg-white/15 px-2 py-1 text-[10px] font-bold text-white transition hover:bg-white/25"
+            className="flex items-center gap-1 bg-white/15 px-2 py-1 text-xs font-bold text-white transition hover:bg-white/25"
           >
             <Undo2 size={11} />
             Undo

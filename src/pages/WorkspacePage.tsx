@@ -1,19 +1,38 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type DragEvent,
+} from 'react'
 import {
   Calendar,
   Check,
   ChevronLeft,
   ChevronRight,
   Clock,
+  Download,
   Gauge,
   Paperclip,
   Plus,
   RefreshCw,
+  Search,
   Sparkles,
-  Users,
+  Trash2,
   Wand2,
+  X,
 } from 'lucide-react'
-import type { Member, Room, Task } from '../types'
+import type { Member, Priority, Room, Status, Task } from '../types'
+import {
+  DEFAULT_FILTERS,
+  filterAndSortTasks,
+  filtersActive,
+  type BoardFilters,
+  type BoardSort,
+} from '../lib/board'
+import { canSetTaskStatus } from '../lib/permissions'
+import { ConfirmDialog } from '../notifications'
 import {
   countdownTo,
   deadlineMoment,
@@ -24,6 +43,7 @@ import {
 import {
   COLOR_HEX,
   PRIORITY_META,
+  STATUS_LABEL,
   STATUS_META,
   balanceScore,
   completedToday,
@@ -35,15 +55,14 @@ import {
   workload,
 } from '../lib/selectors'
 import { useStore } from '../lib/store'
-import { Avatar, AvatarStack, ProgressBar } from '../components/ui'
+import { Avatar, ProgressBar } from '../components/ui'
 import { TaskDetailModal } from '../modals'
 
-// Contribution ring geometry in viewBox units. Dashes use real path units so the
-// round caps and the gap between slices stay consistent around the whole ring.
+// Completion ring geometry in viewBox units. The dash uses real path units so
+// the round caps stay proportional around the whole ring.
 const RING_SIDE = 90
 const RING_RADIUS = 28
 const RING_STROKE = 8
-const RING_GAP = 9
 const RING_LENGTH = (RING_SIDE - RING_RADIUS * 2) * 4 + 2 * Math.PI * RING_RADIUS
 
 export function WorkspacePage({
@@ -52,21 +71,28 @@ export function WorkspacePage({
   onAddTask,
   onAiSplit,
   onRecap,
-  onMembers,
   onTasks,
+  onData,
 }: {
   room: Room
   focusTaskId?: string | null
   onAddTask: () => void
   onAiSplit: () => void
   onRecap: () => void
-  onMembers: () => void
   onTasks: () => void
+  onData: () => void
 }) {
-  const { state, moveTask, onlineIds } = useStore()
+  const { state, moveTask, moveTaskTo, deleteTasks, notify } = useStore()
   const [countdown, setCountdown] = useState(() => countdownTo(deadlineMoment(room.deadline)))
   const [detailId, setDetailId] = useState<string | null>(null)
   const [boardTab, setBoardTab] = useState<Task['status']>('todo')
+  const [filters, setFilters] = useState<BoardFilters>(DEFAULT_FILTERS)
+  const [selected, setSelected] = useState<Set<string>>(() => new Set())
+  const [draggingId, setDraggingId] = useState<string | null>(null)
+  const [dropTarget, setDropTarget] = useState<Status | null>(null)
+  const [bulkStatus, setBulkStatus] = useState<Status>('progress')
+  const [bulkBusy, setBulkBusy] = useState(false)
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false)
   const appliedFocus = useRef<string | null>(null)
 
   // A notification can deep-link to one task without reopening it after a poll.
@@ -96,9 +122,6 @@ export function WorkspacePage({
   const roomMembers = room.memberIds
     .map((id) => memberById(state.members, id))
     .filter((m): m is Member => Boolean(m))
-  const onlineSet = new Set(onlineIds)
-  const onlineRoomMembers = roomMembers.filter((member) => onlineSet.has(member.id))
-
   const balanceLabel =
     score >= 85 ? 'Balanced' : score >= 70 ? 'Watch the load' : 'Needs attention'
   const balanceColor =
@@ -107,23 +130,115 @@ export function WorkspacePage({
   const maxPoints = Math.max(1, ...work.rows.map((row) => row.points))
   const scale = Math.max(maxPoints, work.ideal * 2, 1)
 
+  const visibleTasks = useMemo(
+    () => filterAndSortTasks(room.tasks, state.members, filters),
+    [filters, room.tasks, state.members],
+  )
+  const visibleIds = useMemo(() => new Set(visibleTasks.map((task) => task.id)), [visibleTasks])
+  const selectedTasks = visibleTasks.filter((task) => selected.has(task.id))
+
+  useEffect(() => {
+    setSelected((previous) => {
+      const next = new Set([...previous].filter((id) => visibleIds.has(id)))
+      return next.size === previous.size ? previous : next
+    })
+  }, [visibleIds])
+
+  const isAssignee = (task: Task) =>
+    Boolean(state.sessionUserId && task.assignees.includes(state.sessionUserId))
+  const canDrag = (task: Task) => isLeader || isAssignee(task)
+  const canDrop = (task: Task, target: Status) =>
+    canSetTaskStatus(
+      isLeader,
+      isAssignee(task),
+      task.status,
+      target,
+      (task.submissions?.length ?? 0) > 0,
+    )
+
+  function toggleSelected(taskId: string) {
+    setSelected((previous) => {
+      const next = new Set(previous)
+      if (next.has(taskId)) next.delete(taskId)
+      else next.add(taskId)
+      return next
+    })
+  }
+
+  function handleDragStart(event: DragEvent<HTMLElement>, task: Task) {
+    if (!canDrag(task)) {
+      event.preventDefault()
+      return
+    }
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', task.id)
+    setDraggingId(task.id)
+  }
+
+  function handleDragOver(event: DragEvent<HTMLElement>, target: Status) {
+    const task = draggingId ? room.tasks.find((item) => item.id === draggingId) : null
+    if (!task || task.status === target || !canDrop(task, target)) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'move'
+    if (dropTarget !== target) setDropTarget(target)
+  }
+
+  function handleDrop(event: DragEvent<HTMLElement>, target: Status) {
+    event.preventDefault()
+    const taskId = event.dataTransfer.getData('text/plain') || draggingId
+    setDraggingId(null)
+    setDropTarget(null)
+    if (!taskId) return
+    const task = room.tasks.find((item) => item.id === taskId)
+    if (!task || task.status === target) return
+    if (!canDrop(task, target)) {
+      notify(
+        target === 'approval'
+          ? 'Attach your completed work and keep the task In progress before sending it for approval.'
+          : 'You do not have permission to move this task there.',
+      )
+      return
+    }
+    void moveTaskTo(taskId, target)
+  }
+
+  async function applyBulkMove() {
+    if (!selectedTasks.length || bulkBusy) return
+    setBulkBusy(true)
+    let moved = 0
+    let failure = ''
+    for (const task of selectedTasks) {
+      const result = await moveTaskTo(task.id, bulkStatus)
+      if (result.ok) moved += 1
+      else failure = result.error ?? 'Some tasks could not be moved.'
+    }
+    setBulkBusy(false)
+    setSelected(new Set())
+    if (moved) {
+      notify(`${moved} task${moved === 1 ? '' : 's'} moved to ${STATUS_LABEL[bulkStatus]}`)
+    }
+    if (failure) notify(failure)
+  }
+
+  async function applyBulkDelete() {
+    if (!selectedTasks.length) return
+    await deleteTasks(selectedTasks.map((task) => task.id))
+    setSelected(new Set())
+  }
+
   const detailTask = detailId ? (room.tasks.find((task) => task.id === detailId) ?? null) : null
   const boardTabIndex = Math.max(
     0,
     STATUS_META.findIndex((column) => column.id === boardTab),
   )
 
-  const segments = (() => {
-    const rows = contrib.rows.filter((row) => row.count > 0)
-    const credited = rows.reduce((sum, row) => sum + row.count, 0) || 1
-    let cursor = 0
-    return rows.map((row) => {
-      const start = cursor
-      const length = (row.count / credited) * 100
-      cursor += length
-      return { row, start, length }
-    })
-  })()
+  const contributors = contrib.rows.filter((row) => row.pct > 0)
+  const ringPct = progress.pct
+  const ringArc =
+    ringPct >= 100
+      ? RING_LENGTH
+      : Math.max((ringPct / 100) * RING_LENGTH - RING_STROKE, 0)
+  const ringInset = ringPct >= 100 ? 0 : RING_STROKE / 2
 
   return (
     <div className="mx-auto max-w-7xl px-5 py-7 sm:px-8 sm:py-9">
@@ -139,7 +254,7 @@ export function WorkspacePage({
             <button type="button" onClick={onAiSplit} className="primary-btn">
               <Sparkles size={14} />
               AI Split Tasks
-              <span className="bg-teal-500/40 px-1.5 py-0.5 text-[8px] font-bold tracking-[.1em]">
+              <span className="bg-teal-500/40 px-1.5 py-0.5 text-[10px] font-bold tracking-[.1em]">
                 BETA
               </span>
             </button>
@@ -168,14 +283,14 @@ export function WorkspacePage({
                 <p className="text-xl font-extrabold tabular-nums tracking-tight text-teal-700 sm:text-2xl">
                   {String(tile.value).padStart(2, '0')}
                 </p>
-                <p className="mt-1 text-[9px] font-semibold text-slate-400">{tile.label}</p>
+                <p className="mt-1 text-[11px] font-semibold text-slate-400">{tile.label}</p>
               </div>
             ))}
           </div>
 
           <div className="border-t border-slate-100 pt-4 sm:min-w-[190px] sm:border-l sm:border-t-0 sm:pl-6 sm:pt-0">
             <p
-              className={`text-[10px] font-bold uppercase tracking-[.14em] ${
+              className={`text-xs font-bold uppercase tracking-[.14em] ${
                 countdown.expired ? 'text-rose-500' : 'text-teal-600'
               }`}
             >
@@ -188,10 +303,10 @@ export function WorkspacePage({
       </section>
 
       {/* Stat cards ------------------------------------------------------ */}
-      <section className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <section className="mt-4 grid gap-3 sm:grid-cols-3">
         <div className="panel p-5">
           <div className="flex items-start justify-between">
-            <p className="text-[10px] font-semibold text-slate-400">Overall completion</p>
+            <p className="text-xs font-semibold text-slate-400">Overall completion</p>
             <span className={`grid size-7 place-items-center ${tone.icon}`}>
               <Check size={13} />
             </span>
@@ -203,7 +318,7 @@ export function WorkspacePage({
           <button
             type="button"
             onClick={onTasks}
-            className="mt-2 text-left text-[10px] text-slate-400 transition hover:text-teal-700"
+            className="mt-2 text-left text-xs text-slate-400 transition hover:text-teal-700"
           >
             +{todayDone} completed today · {progress.done}/{progress.total} total
           </button>
@@ -211,7 +326,7 @@ export function WorkspacePage({
 
         <div className="panel p-5">
           <div className="flex items-start justify-between">
-            <p className="text-[10px] font-semibold text-slate-400">Workload balance</p>
+            <p className="text-xs font-semibold text-slate-400">Workload balance</p>
             <span className="grid size-7 place-items-center bg-teal-50 text-teal-600">
               <Gauge size={13} />
             </span>
@@ -219,7 +334,7 @@ export function WorkspacePage({
           <p className={`mt-3 text-[22px] font-extrabold leading-tight ${balanceColor}`}>
             {balanceLabel}
           </p>
-          <p className="mt-2 flex items-center gap-1.5 text-[10px] text-slate-400">
+          <p className="mt-2 flex items-center gap-1.5 text-xs text-slate-400">
             <span className="size-1.5 bg-emerald-500" />
             Ideal range
             <span className="text-slate-300">·</span>
@@ -229,7 +344,7 @@ export function WorkspacePage({
 
         <div className="panel p-5">
           <div className="flex items-start justify-between">
-            <p className="text-[10px] font-semibold text-slate-400">Upcoming deadlines</p>
+            <p className="text-xs font-semibold text-slate-400">Upcoming deadlines</p>
             <span className="grid size-7 place-items-center bg-amber-50 text-amber-600">
               <Clock size={13} />
             </span>
@@ -237,7 +352,7 @@ export function WorkspacePage({
           <p className="mt-3 text-3xl font-extrabold tabular-nums tracking-tight text-slate-950">
             {deadlines.count}
           </p>
-          <p className="mt-2 text-[10px] text-slate-400">
+          <p className="mt-2 text-xs text-slate-400">
             <span className={deadlines.within24 > 0 ? 'font-semibold text-amber-600' : ''}>
               {deadlines.within24} due within 24h
             </span>
@@ -248,37 +363,6 @@ export function WorkspacePage({
           </p>
         </div>
 
-        <div className="panel p-5">
-          <div className="flex items-start justify-between">
-            <p className="text-[10px] font-semibold text-slate-400">Active members</p>
-            <span className="grid size-7 place-items-center bg-sky-50 text-sky-600">
-              <Users size={13} />
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={onMembers}
-            className="mt-3 flex w-full items-center gap-2 text-left"
-          >
-            <span className="text-3xl font-extrabold tabular-nums tracking-tight text-slate-950">
-              {roomMembers.length}
-            </span>
-            <AvatarStack members={roomMembers} max={4} size="md" />
-            <span
-              className={`ml-auto flex items-center gap-1.5 text-[9px] font-semibold ${
-                onlineRoomMembers.length ? 'text-emerald-600' : 'text-slate-400'
-              }`}
-              title={onlineRoomMembers.map((member) => member.name).join(', ') || 'Nobody online'}
-            >
-              <span
-                className={`size-1.5 rounded-full ${
-                  onlineRoomMembers.length ? 'bg-emerald-500' : 'bg-slate-300'
-                }`}
-              />
-              {onlineRoomMembers.length} of {roomMembers.length} online
-            </span>
-          </button>
-        </div>
       </section>
 
       {/* Workload + contribution ----------------------------------------- */}
@@ -290,7 +374,10 @@ export function WorkspacePage({
               Ideal Avg: <strong className="font-bold text-slate-500">{work.ideal.toFixed(1)}</strong>
             </span>
           </div>
-          <div className="space-y-4 px-5 py-5">
+          <p className="px-5 pt-3 text-[11px] text-slate-400">
+            Total points assigned to each member, including completed tasks.
+          </p>
+          <div className="space-y-4 px-5 pb-5 pt-4">
             {work.rows.map((row) => {
               const barColor =
                 row.points === 0
@@ -330,113 +417,251 @@ export function WorkspacePage({
         <div className="panel lg:col-span-5">
           <div className="panel-head">
             <h3 className="panel-title">Contribution analytics</h3>
-            <span className="text-[9px] font-bold uppercase tracking-[.12em] text-slate-400">
+            <span className="text-[11px] font-bold uppercase tracking-[.12em] text-slate-400">
               Live share
             </span>
           </div>
           {contrib.done === 0 ? (
             <div className="flex flex-col items-center justify-center px-5 py-10">
               <div className="grid size-24 place-items-center border border-dashed border-slate-200 text-center">
-                <span className="text-[9px] font-semibold text-slate-400">
+                <span className="text-[11px] font-semibold text-slate-400">
                   No completed
                   <br />
                   tasks yet
                 </span>
               </div>
-              <p className="mt-4 text-[10px] text-slate-400">
+              <p className="mt-4 text-xs text-slate-400">
                 Contribution appears once work is done.
               </p>
             </div>
           ) : (
-            <div className="flex flex-wrap items-center gap-5 px-5 py-5">
-              <div className="relative size-24 shrink-0">
-                <svg viewBox="0 0 100 100" className="size-24" aria-hidden="true">
-                  <rect
-                    x="5"
-                    y="5"
-                    width="90"
-                    height="90"
-                    rx="28"
-                    fill="none"
-                    stroke="#f1f5f9"
-                    strokeWidth="8"
-                  />
-                  {segments.map(({ row, start, length }) => {
-                    const from = (start / 100) * RING_LENGTH
-                    const span = (length / 100) * RING_LENGTH
-                    const capsule = span - RING_GAP - RING_STROKE
-                    const rounded = capsule > 0.5
-                    const drawn = rounded ? capsule : Math.max(span - RING_GAP, 0.5)
-                    const inset = rounded ? RING_GAP / 2 + RING_STROKE / 2 : RING_GAP / 2
-                    return (
-                      <rect
-                        key={row.member.id}
-                        x="5"
-                        y="5"
-                        width={RING_SIDE}
-                        height={RING_SIDE}
-                        rx={RING_RADIUS}
-                        fill="none"
-                        stroke={COLOR_HEX[row.member.color] ?? '#94a3b8'}
-                        strokeWidth={RING_STROKE}
-                        strokeLinecap={rounded ? 'round' : 'butt'}
-                        strokeDasharray={`${drawn} ${RING_LENGTH}`}
-                        strokeDashoffset={-(from + inset)}
-                      />
-                    )
-                  })}
-                </svg>
-                <div className="pointer-events-none absolute inset-0 grid place-items-center text-center">
-                  <div>
-                    <p className="text-base font-extrabold tabular-nums leading-none text-slate-900">
-                      {progress.pct}%
-                    </p>
-                    <p className="mt-1 text-[7px] font-bold uppercase tracking-[.1em] text-slate-400">
-                      Complete
-                    </p>
-                  </div>
+            <>
+              <div className="px-5 pt-5">
+                <div
+                  className="flex h-2.5 w-full overflow-hidden bg-slate-100"
+                  role="img"
+                  aria-label={`Contribution share: ${contributors
+                    .map((row) => `${row.member.name} ${row.pct}%`)
+                    .join(', ')}`}
+                >
+                  {contributors.map((row) => (
+                    <span
+                      key={row.member.id}
+                      className="h-full transition-all duration-500"
+                      style={{
+                        width: `${row.pct}%`,
+                        background: COLOR_HEX[row.member.color] ?? '#94a3b8',
+                      }}
+                      title={`${row.member.name}: ${row.pct}%`}
+                    />
+                  ))}
                 </div>
               </div>
 
-              <div className="min-w-[150px] flex-1 space-y-2.5">
+              <div className="flex flex-wrap items-center gap-5 px-5 pb-5 pt-4">
+                <div className="relative size-24 shrink-0">
+                  <svg viewBox="0 0 100 100" className="size-24" aria-hidden="true">
+                    <rect
+                      x="5"
+                      y="5"
+                      width="90"
+                      height="90"
+                      rx="28"
+                      fill="none"
+                      stroke="#f1f5f9"
+                      strokeWidth="8"
+                    />
+                    {ringPct > 0 && (
+                      <rect
+                        x="5"
+                        y="5"
+                        width="90"
+                        height="90"
+                        rx="28"
+                        fill="none"
+                        stroke="#0d9488"
+                        strokeWidth={RING_STROKE}
+                        strokeLinecap={ringPct >= 100 ? 'butt' : 'round'}
+                        strokeDasharray={`${ringArc} ${RING_LENGTH}`}
+                        strokeDashoffset={-ringInset}
+                      />
+                    )}
+                  </svg>
+                  <div className="pointer-events-none absolute inset-0 grid place-items-center text-center">
+                    <div>
+                      <p className="text-base font-extrabold tabular-nums leading-none text-slate-900">
+                        {progress.pct}%
+                      </p>
+                      <p className="mt-1 text-[10px] font-bold uppercase tracking-[.1em] text-slate-400">
+                        Complete
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="min-w-[150px] flex-1 space-y-2.5">
                 {contrib.rows.map((row, index) => (
                   <div key={row.member.id} className="flex items-center gap-2">
-                    <span className="w-3 text-[9px] tabular-nums text-slate-400">{index + 1}</span>
+                    <span className="w-3 text-[11px] tabular-nums text-slate-400">{index + 1}</span>
                     <Avatar member={row.member} size="sm" />
-                    <span className="flex-1 truncate text-[10px] font-semibold text-slate-600">
+                    <span className="flex-1 truncate text-xs font-semibold text-slate-600">
                       {row.member.name}
                     </span>
                     <span
                       className="size-1.5 shrink-0"
                       style={{ background: COLOR_HEX[row.member.color] }}
                     />
-                    <span className="w-8 text-right text-[10px] font-bold tabular-nums text-slate-500">
+                    <span className="w-8 text-right text-xs font-bold tabular-nums text-slate-500">
                       {row.pct}%
                     </span>
                   </div>
                 ))}
+                </div>
               </div>
-            </div>
+            </>
           )}
         </div>
       </section>
 
       {/* Task board ------------------------------------------------------ */}
       <section className="mt-6">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-extrabold tracking-tight text-slate-900">Task Board</h3>
-          {isLeader && (
-            <button
-              type="button"
-              onClick={onAddTask}
-              className="flex items-center gap-1 text-[11px] font-bold text-teal-600 transition hover:text-teal-800"
-            >
-              <Plus size={13} />
-              Add task
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-extrabold tracking-tight text-slate-900">Task Board</h3>
+            <p className="mt-0.5 text-[11px] text-slate-400">
+              Drag a card onto a status tab, or use the arrows on the card.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={onData} className="secondary-btn">
+              <Download size={13} />
+              Data
             </button>
-          )}
+            {isLeader && (
+              <button type="button" onClick={onAddTask} className="primary-btn">
+                <Plus size={14} />
+                Add task
+              </button>
+            )}
+          </div>
         </div>
 
+        <div className="mt-3 flex flex-col gap-2 border border-slate-200 bg-white p-3 sm:flex-row sm:flex-wrap sm:items-center">
+          <label className="relative min-w-0 flex-1 sm:max-w-xs">
+            <span className="sr-only">Search tasks</span>
+            <Search
+              size={14}
+              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400"
+            />
+            <input
+              type="search"
+              value={filters.query}
+              onChange={(event) => setFilters({ ...filters, query: event.target.value })}
+              placeholder="Search tasks or people"
+              className="field mt-0 pl-8"
+            />
+          </label>
+          <select
+            value={filters.assignee}
+            onChange={(event) => setFilters({ ...filters, assignee: event.target.value })}
+            aria-label="Filter by assignee"
+            className="field mt-0 py-2 sm:w-auto"
+          >
+            <option value="all">Everyone</option>
+            <option value="unassigned">Unassigned</option>
+            {roomMembers.map((member) => (
+              <option key={member.id} value={member.id}>
+                {member.name}
+              </option>
+            ))}
+          </select>
+          <select
+            value={filters.priority}
+            onChange={(event) =>
+              setFilters({ ...filters, priority: event.target.value as Priority | 'all' })
+            }
+            aria-label="Filter by priority"
+            className="field mt-0 py-2 sm:w-auto"
+          >
+            <option value="all">All priorities</option>
+            <option value="high">High</option>
+            <option value="med">Med</option>
+            <option value="low">Low</option>
+          </select>
+          <select
+            value={filters.sort}
+            onChange={(event) => setFilters({ ...filters, sort: event.target.value as BoardSort })}
+            aria-label="Sort tasks"
+            className="field mt-0 py-2 sm:w-auto"
+          >
+            <option value="board">Board order</option>
+            <option value="due">Due date</option>
+            <option value="priority">Priority</option>
+            <option value="newest">Newest</option>
+          </select>
+          {filtersActive(filters) && (
+            <button
+              type="button"
+              onClick={() => setFilters(DEFAULT_FILTERS)}
+              className="ghost-btn shrink-0"
+            >
+              <X size={12} />
+              Clear
+            </button>
+          )}
+          <span className="text-[11px] font-semibold text-slate-400 sm:ml-auto">
+            {visibleTasks.length} of {room.tasks.length} tasks
+          </span>
+        </div>
+
+        {selected.size > 0 && (
+          <div className="mt-2 flex flex-wrap items-center gap-2 border border-teal-200 bg-teal-50 px-3 py-2">
+            <span className="text-xs font-bold text-teal-800">{selected.size} selected</span>
+            <button
+              type="button"
+              onClick={() => setSelected(new Set(visibleTasks.map((task) => task.id)))}
+              className="text-[11px] font-bold text-teal-700 underline-offset-2 hover:underline"
+            >
+              Select all visible
+            </button>
+            <select
+              value={bulkStatus}
+              onChange={(event) => setBulkStatus(event.target.value as Status)}
+              aria-label="Move selected tasks to"
+              className="field mt-0 w-auto py-1.5 text-xs"
+            >
+              {STATUS_META.map((column) => (
+                <option key={column.id} value={column.id}>
+                  {column.label}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => void applyBulkMove()}
+              disabled={bulkBusy}
+              className="primary-btn py-1.5"
+            >
+              {bulkBusy ? 'Moving…' : 'Move selected'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmBulkDelete(true)}
+              className="flex items-center gap-1 border border-rose-200 bg-white px-2.5 py-1.5 text-[11px] font-bold text-rose-600 transition hover:bg-rose-50"
+            >
+              <Trash2 size={12} /> Delete
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelected(new Set())}
+              className="ghost-btn ml-auto"
+            >
+              Clear selection
+            </button>
+          </div>
+        )}
+
+        {/* Status tabs: compact like the original board, and drop targets. */}
         <div className="mt-3 border border-slate-200 bg-white">
           <div
             className="relative grid grid-cols-2 sm:grid-cols-4"
@@ -449,27 +674,47 @@ export function WorkspacePage({
             }
           >
             {STATUS_META.map((column) => {
-              const count = room.tasks.filter((task) => task.status === column.id).length
+              const count = visibleTasks.filter((task) => task.status === column.id).length
               const active = boardTab === column.id
+              const dropping = dropTarget === column.id
               return (
                 <button
                   key={column.id}
                   type="button"
                   onClick={() => setBoardTab(column.id)}
+                  onDragOver={(event) => handleDragOver(event, column.id)}
+                  onDragLeave={(event) => {
+                    const next = event.relatedTarget as Node | null
+                    if (next && event.currentTarget.contains(next)) return
+                    setDropTarget((current) => (current === column.id ? null : current))
+                  }}
+                  onDrop={(event) => handleDrop(event, column.id)}
                   aria-pressed={active}
-                  className={`flex items-center justify-center gap-2 border-b-[3px] border-b-transparent px-3 py-3 text-[10px] font-bold transition sm:px-4 ${
-                    active
-                      ? 'bg-white text-teal-700'
-                      : 'bg-white text-slate-500 hover:bg-slate-50 hover:text-slate-700'
+                  title={draggingId ? `Drop to move to ${column.label}` : undefined}
+                  className={`flex min-h-11 items-center justify-center gap-2 border-b-[3px] border-b-transparent px-3 py-3 text-[11px] font-bold transition sm:px-4 ${
+                    dropping
+                      ? 'bg-teal-50 text-teal-700 ring-2 ring-inset ring-teal-300'
+                      : active
+                        ? 'bg-white text-teal-700'
+                        : 'bg-white text-slate-500 hover:bg-slate-50 hover:text-slate-700'
                   }`}
                 >
                   <span className="flex min-w-0 items-center gap-1.5">
                     <span className={`size-1.5 shrink-0 ${column.dot}`} />
-                    <span className="truncate">{column.label}</span>
+                    <span className="truncate">
+                      {column.id === 'approval' ? (
+                        <>
+                          <span className="sm:hidden">Approval</span>
+                          <span className="hidden sm:inline">{column.label}</span>
+                        </>
+                      ) : (
+                        column.label
+                      )}
+                    </span>
                   </span>
                   <span
-                    className={`shrink-0 border px-1.5 py-0.5 text-[9px] tabular-nums ${
-                      active
+                    className={`shrink-0 border px-1.5 py-0.5 text-[11px] tabular-nums ${
+                      active || dropping
                         ? 'border-teal-200 bg-teal-50 text-teal-700'
                         : 'border-slate-200 bg-white text-slate-500'
                     }`}
@@ -484,7 +729,7 @@ export function WorkspacePage({
 
           <div className="bg-slate-50/70 p-3">
             <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-              {room.tasks
+              {visibleTasks
                 .filter((task) => task.status === boardTab)
                 .map((task) => (
                   <TaskCard
@@ -493,14 +738,22 @@ export function WorkspacePage({
                     members={state.members}
                     isLeader={isLeader}
                     viewerId={state.sessionUserId}
+                    selected={selected.has(task.id)}
+                    dragging={draggingId === task.id}
+                    onToggleSelect={() => toggleSelected(task.id)}
+                    onDragStart={(event) => handleDragStart(event, task)}
+                    onDragEnd={() => {
+                      setDraggingId(null)
+                      setDropTarget(null)
+                    }}
                     onMove={(direction) => moveTask(room.id, task.id, direction)}
                     onOpen={() => setDetailId(task.id)}
                   />
                 ))}
             </div>
-            {room.tasks.filter((task) => task.status === boardTab).length === 0 && (
+            {visibleTasks.filter((task) => task.status === boardTab).length === 0 && (
               <p className="border border-dashed border-slate-300 bg-white/60 px-4 py-10 text-center text-[11px] font-semibold text-slate-400">
-                No tasks in this tab
+                No tasks match this view
               </p>
             )}
           </div>
@@ -516,6 +769,24 @@ export function WorkspacePage({
           onClose={() => setDetailId(null)}
         />
       )}
+
+      {confirmBulkDelete && (
+        <ConfirmDialog
+          title={`Delete ${selectedTasks.length} task${selectedTasks.length === 1 ? '' : 's'}?`}
+          subtitle="Bulk delete"
+          confirmLabel="Delete tasks"
+          onConfirm={() => {
+            setConfirmBulkDelete(false)
+            void applyBulkDelete()
+          }}
+          onClose={() => setConfirmBulkDelete(false)}
+        >
+          <p>
+            The selected tasks disappear from this board for everyone. You can undo this from the
+            bar that appears at the bottom of the screen.
+          </p>
+        </ConfirmDialog>
+      )}
     </div>
   )
 }
@@ -525,6 +796,11 @@ function TaskCard({
   members,
   isLeader,
   viewerId,
+  selected = false,
+  dragging = false,
+  onToggleSelect,
+  onDragStart,
+  onDragEnd,
   onMove,
   onOpen,
 }: {
@@ -532,6 +808,11 @@ function TaskCard({
   members: Member[]
   isLeader: boolean
   viewerId: string | null
+  selected?: boolean
+  dragging?: boolean
+  onToggleSelect?: () => void
+  onDragStart?: (event: DragEvent<HTMLElement>) => void
+  onDragEnd?: () => void
   onMove: (direction: -1 | 1) => void
   onOpen: () => void
 }) {
@@ -557,15 +838,32 @@ function TaskCard({
           onOpen()
         }
       }}
+      draggable={canWorkOn && Boolean(onDragStart)}
+      onDragStart={onDragStart}
+      onDragEnd={onDragEnd}
       tabIndex={0}
       aria-label={`Open details for ${task.title}`}
-      className="group flex h-full min-h-[176px] cursor-pointer flex-col border border-slate-200 bg-white p-4 shadow-sm transition hover:border-teal-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-300"
+      className={`group flex h-full min-h-[150px] cursor-pointer flex-col border bg-white p-4 shadow-sm transition hover:border-teal-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-300 sm:min-h-[176px] ${
+        selected ? 'border-teal-400 ring-1 ring-teal-200' : 'border-slate-200'
+      } ${dragging ? 'opacity-50' : ''}`}
     >
-      <div className="flex items-center justify-between">
-        <span className="bg-slate-100 px-1.5 py-0.5 text-[8px] font-bold tracking-[.08em] text-slate-500">
-          {task.category}
-        </span>
-        <span className={`flex items-center gap-1 text-[9px] font-bold ${priority.text}`}>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          {onToggleSelect && (
+            <input
+              type="checkbox"
+              checked={selected}
+              onClick={(event) => event.stopPropagation()}
+              onChange={onToggleSelect}
+              aria-label={`Select ${task.title}`}
+              className="size-4 shrink-0 accent-teal-600"
+            />
+          )}
+          <span className="bg-slate-100 px-1.5 py-0.5 text-xs font-bold tracking-[.08em] text-slate-500">
+            {task.category}
+          </span>
+        </div>
+        <span className={`flex items-center gap-1 text-[11px] font-bold ${priority.text}`}>
           <span className={`size-1.5 ${priority.dot}`} />
           {priority.label}
         </span>
@@ -610,19 +908,19 @@ function TaskCard({
       </div>
 
       {task.description && !done && (
-        <p className="mt-1.5 line-clamp-2 text-[10px] leading-relaxed text-slate-400">
+        <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-slate-400">
           {task.description}
         </p>
       )}
 
       {approval && !isLeader && (
-        <p className="mt-2 border border-sky-100 bg-sky-50 px-2 py-1.5 text-[9px] font-semibold text-sky-700">
+        <p className="mt-2 border border-sky-100 bg-sky-50 px-2 py-1.5 text-[11px] font-semibold text-sky-700">
           Awaiting Leader approval
         </p>
       )}
 
       {task.status === 'progress' && task.revision && (
-        <p className="mt-2 line-clamp-2 border border-amber-100 bg-amber-50 px-2 py-1.5 text-[9px] font-semibold text-amber-700">
+        <p className="mt-2 line-clamp-2 border border-amber-100 bg-amber-50 px-2 py-1.5 text-[11px] font-semibold text-amber-700">
           Revision: {task.revision.note}
         </p>
       )}
@@ -640,7 +938,7 @@ function TaskCard({
               href={task.attachment.url}
               target="_blank"
               rel="noreferrer"
-              className="flex items-center gap-1.5 px-2 py-2 text-[10px] text-slate-500 hover:text-teal-700"
+              className="flex items-center gap-1.5 px-2 py-2 text-xs text-slate-500 hover:text-teal-700"
             >
               <Paperclip size={11} />
               {task.attachment.name}
@@ -650,7 +948,7 @@ function TaskCard({
       )}
 
       {approval && (task.submissions?.length ?? 0) > 0 && (
-        <div className="mt-2 flex items-center gap-1.5 border border-sky-100 bg-sky-50 px-2 py-1.5 text-[9px] font-semibold text-sky-700">
+        <div className="mt-2 flex items-center gap-1.5 border border-sky-100 bg-sky-50 px-2 py-1.5 text-[11px] font-semibold text-sky-700">
           <Paperclip size={11} />
           Attached file
           <span className="ml-auto tabular-nums">{task.submissions?.length}</span>
@@ -662,15 +960,15 @@ function TaskCard({
           {first && (
             <>
               <Avatar member={first} size="sm" />
-              <span className="truncate text-[10px] text-slate-500">{first.name}</span>
+              <span className="truncate text-xs text-slate-500">{first.name}</span>
               {assignees.length > 1 && (
-                <span className="text-[9px] font-semibold text-slate-400">
+                <span className="text-[11px] font-semibold text-slate-400">
                   +{assignees.length - 1}
                 </span>
               )}
             </>
           )}
-          {!first && <span className="text-[10px] text-slate-400">Unassigned</span>}
+          {!first && <span className="text-xs text-slate-400">Unassigned</span>}
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
@@ -679,7 +977,10 @@ function TaskCard({
             {formatShort(task.due)}
           </span>
           <div className="flex items-center">
-            {!approval && task.status !== 'todo' && canWorkOn && (
+            {!approval &&
+              task.status !== 'todo' &&
+              canWorkOn &&
+              (task.status !== 'done' || isLeader) && (
               <button
                 type="button"
                 onClick={(event) => {
@@ -688,7 +989,7 @@ function TaskCard({
                 }}
                 aria-label={`Move ${task.title} back`}
                 title={approval ? 'Send back for changes' : 'Move back'}
-                className="grid size-6 place-items-center border border-slate-300 bg-white text-slate-500 shadow-sm transition hover:border-slate-400 hover:bg-slate-100 hover:text-slate-800"
+                className="grid size-8 place-items-center border border-slate-300 bg-white text-slate-500 shadow-sm transition hover:border-slate-400 hover:bg-slate-100 hover:text-slate-800"
               >
                 <ChevronLeft size={14} />
               </button>
@@ -702,7 +1003,7 @@ function TaskCard({
                 }}
                 aria-label={`Move ${task.title} forward`}
                 title="Move forward"
-                className="grid size-6 place-items-center border border-slate-300 bg-white text-slate-500 shadow-sm transition hover:border-teal-300 hover:bg-teal-50 hover:text-teal-700"
+                className="grid size-8 place-items-center border border-slate-300 bg-white text-slate-500 shadow-sm transition hover:border-teal-300 hover:bg-teal-50 hover:text-teal-700"
               >
                 <ChevronRight size={14} />
               </button>

@@ -58,6 +58,7 @@ export function HubPage({
                 tabIndex={0}
                 onClick={() => onOpenRoom(room)}
                 onKeyDown={(event) => {
+                  if (event.target !== event.currentTarget) return
                   if (event.key === 'Enter' || event.key === ' ') {
                     event.preventDefault()
                     onOpenRoom(room)
@@ -71,7 +72,7 @@ export function HubPage({
                   </div>
                   <div className="flex items-center gap-1.5">
                     <span
-                      className={`px-2 py-1 text-[9px] font-bold tracking-[.04em] ${
+                      className={`px-2 py-1 text-[11px] font-bold tracking-[.04em] ${
                         leader
                           ? 'bg-teal-50 text-teal-700'
                           : 'bg-slate-100 text-slate-500'
@@ -102,7 +103,7 @@ export function HubPage({
                 </p>
 
                 <div className="mt-4">
-                  <div className="flex items-center justify-between text-[10px] text-slate-400">
+                  <div className="flex items-center justify-between text-xs text-slate-400">
                     <span>Progress</span>
                     <span className="font-bold tabular-nums text-slate-700">
                       {progress.pct}%
@@ -115,7 +116,7 @@ export function HubPage({
                   />
                 </div>
 
-                <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3 text-[10px] text-slate-400">
+                <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3 text-xs text-slate-400">
                   <span className="flex items-center gap-1.5">
                     <Users size={12} />
                     {room.memberIds.length} members
@@ -131,7 +132,7 @@ export function HubPage({
         </div>
       )}
 
-      <p className="mt-6 text-[10px] text-slate-400">
+      <p className="mt-6 text-xs text-slate-400">
         {rooms.length} active room{rooms.length === 1 ? '' : 's'} · {members.length} people in the
         G-Lab directory
       </p>
