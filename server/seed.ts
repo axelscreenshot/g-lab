@@ -292,7 +292,7 @@ const DEMO_TEAM_BRIEF = `Registration validation notes\n\n- Email format check\n
  * Adds the four-person sample project once. A meta flag keeps it from coming
  * back after the leader deletes the room.
  */
-export function ensureDemoTeamRoom() {
+export async function ensureDemoTeamRoom() {
   const seeded = db
     .prepare("SELECT value FROM meta WHERE key = 'demo-team-seeded'")
     .get() as { value: string } | null
@@ -408,10 +408,10 @@ export function ensureDemoTeamRoom() {
     ).run()
   })()
 
-  bumpVersion()
+  await bumpVersion()
 }
 
-export function seedIfEmpty() {
+export async function seedIfEmpty() {
   const existing = db.prepare('SELECT COUNT(*) AS count FROM members').get() as { count: number }
   if (existing.count > 0) return
 
@@ -534,5 +534,5 @@ export function seedIfEmpty() {
     })
   })()
 
-  bumpVersion()
+  await bumpVersion()
 }

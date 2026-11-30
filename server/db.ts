@@ -1,6 +1,8 @@
-import { Database } from 'bun:sqlite'
+import { Database, type SQLQueryBindings } from 'bun:sqlite'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { Pool } from '@neondatabase/serverless'
 import type {
   AppState,
   Category,
@@ -23,13 +25,17 @@ export const DATA_DIR = process.env.GLAB_DATA_DIR
   ? resolve(process.env.GLAB_DATA_DIR)
   : join(import.meta.dir, 'data')
 export const UPLOAD_DIR = join(DATA_DIR, 'uploads')
-mkdirSync(UPLOAD_DIR, { recursive: true })
+const DATABASE_URL = process.env.DATABASE_URL
+if (!DATABASE_URL) mkdirSync(UPLOAD_DIR, { recursive: true })
 
-export const db = new Database(join(DATA_DIR, 'glab.sqlite'), { create: true })
-db.exec('PRAGMA journal_mode = WAL;')
-db.exec('PRAGMA foreign_keys = ON;')
+export const db = new Database(DATABASE_URL ? ':memory:' : join(DATA_DIR, 'glab.sqlite'), {
+  create: true,
+})
 
-db.exec(`
+if (!DATABASE_URL) {
+  db.exec('PRAGMA journal_mode = WAL;')
+  db.exec('PRAGMA foreign_keys = ON;')
+  db.exec(`
   CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -88,6 +94,7 @@ db.exec(`
     size INTEGER NOT NULL,
     owner_id TEXT NOT NULL REFERENCES members(id),
     room_id TEXT REFERENCES rooms(id) ON DELETE CASCADE,
+    blob_path TEXT,
     created_at TEXT NOT NULL
   );
 
@@ -153,18 +160,240 @@ db.exec(`
     at TEXT NOT NULL,
     read_at TEXT
   );
-`)
+  `)
 
-// Existing databases predate soft deletes, which back the task undo window.
-const taskColumns = db.prepare('PRAGMA table_info(tasks)').all() as { name: string }[]
-if (!taskColumns.some((column) => column.name === 'deleted_at')) {
-  db.exec('ALTER TABLE tasks ADD COLUMN deleted_at TEXT')
+  // Existing databases predate soft deletes, which back the task undo window.
+  const taskColumns = db.prepare('PRAGMA table_info(tasks)').all() as { name: string }[]
+  if (!taskColumns.some((column) => column.name === 'deleted_at')) {
+    db.exec('ALTER TABLE tasks ADD COLUMN deleted_at TEXT')
+  }
+  const fileColumns = db.prepare('PRAGMA table_info(files)').all() as { name: string }[]
+  if (!fileColumns.some((column) => column.name === 'blob_path')) {
+    db.exec('ALTER TABLE files ADD COLUMN blob_path TEXT')
+  }
 }
 
-export function getVersion(): number {
-  const row = db.prepare("SELECT value FROM meta WHERE key = 'version'").get() as
-    | { value: string }
-    | null
+const postgres = DATABASE_URL ? new Pool({ connectionString: DATABASE_URL }) : null
+export const usesNeonDatabase = postgres !== null
+type QueryExecutor = {
+  query: (statement: string, values?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }>
+  release?: () => void
+}
+const postgresTransaction = new AsyncLocalStorage<QueryExecutor>()
+const sqliteTransaction = new AsyncLocalStorage<boolean>()
+let sqliteQueue: Promise<void> = Promise.resolve()
+
+const POSTGRES_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS members (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, initials TEXT NOT NULL, color TEXT NOT NULL,
+    role TEXT NOT NULL, position BIGSERIAL
+  )`,
+  `CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY, member_id TEXT NOT NULL UNIQUE REFERENCES members(id) ON DELETE CASCADE,
+    email TEXT NOT NULL, username TEXT NOT NULL, password_hash TEXT NOT NULL, salt TEXT NOT NULL
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS accounts_email_lower_idx ON accounts (lower(email))`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS accounts_username_lower_idx ON accounts (lower(username))`,
+  `CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    expires_at BIGINT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS reset_codes (
+    member_id TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    code TEXT NOT NULL, expires_at BIGINT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS rooms (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, code TEXT NOT NULL UNIQUE,
+    tone TEXT NOT NULL, deadline TEXT NOT NULL, owner_id TEXT NOT NULL REFERENCES members(id),
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS room_members (
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    position BIGSERIAL, PRIMARY KEY (room_id, member_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS files (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, size BIGINT NOT NULL,
+    owner_id TEXT NOT NULL REFERENCES members(id), room_id TEXT REFERENCES rooms(id) ON DELETE CASCADE,
+    blob_path TEXT, created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY, room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    title TEXT NOT NULL, description TEXT, category TEXT NOT NULL, priority TEXT NOT NULL,
+    assignees TEXT NOT NULL, due TEXT NOT NULL, points INTEGER NOT NULL, status TEXT NOT NULL,
+    completed_at TEXT, created_at TEXT NOT NULL, revision TEXT,
+    attachment_id TEXT REFERENCES files(id) ON DELETE SET NULL, deleted_at TEXT,
+    position BIGSERIAL
+  )`,
+  `CREATE TABLE IF NOT EXISTS submissions (
+    id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    member_id TEXT NOT NULL REFERENCES members(id), file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS logs (
+    id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES members(id),
+    room_id TEXT REFERENCES rooms(id) ON DELETE SET NULL, action TEXT NOT NULL,
+    detail TEXT NOT NULL, at TEXT NOT NULL, tone TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS revisions (
+    id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    note TEXT NOT NULL, by TEXT NOT NULL REFERENCES members(id), at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS comments (
+    id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    member_id TEXT NOT NULL REFERENCES members(id), body TEXT NOT NULL, at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
+    room_id TEXT REFERENCES rooms(id) ON DELETE CASCADE,
+    task_id TEXT REFERENCES tasks(id) ON DELETE CASCADE, at TEXT NOT NULL, read_at TEXT
+  )`,
+]
+
+export async function initializeDatabase(): Promise<void> {
+  if (!postgres) return
+  for (const statement of POSTGRES_SCHEMA) {
+    await postgres.query(statement)
+  }
+  await postgres.query('ALTER TABLE files ADD COLUMN IF NOT EXISTS blob_path TEXT')
+  await postgres.query('CREATE UNIQUE INDEX IF NOT EXISTS rooms_code_upper_idx ON rooms (upper(code))')
+}
+
+function postgresStatement(statement: string): string {
+  let index = 0
+  let result = ''
+  let quote: "'" | '"' | null = null
+  for (const character of statement) {
+    if (quote) {
+      result += character
+      if (character === quote) quote = null
+    } else if (character === "'" || character === '"') {
+      quote = character
+      result += character
+    } else if (character === '?') {
+      index += 1
+      result += `$${index}`
+    } else {
+      result += character
+    }
+  }
+  return result.replace(/\bAS\s+([a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*)\b/g, 'AS "$1"')
+}
+
+async function acquireSqliteQueue(): Promise<() => void> {
+  let release = () => {}
+  const previous = sqliteQueue
+  sqliteQueue = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await previous
+  return release
+}
+
+async function postgresQuery(statement: string, values: unknown[] = []) {
+  const executor = postgresTransaction.getStore() ?? postgres
+  if (!executor) throw new Error('PostgreSQL is not configured.')
+  return executor.query(postgresStatement(statement), values)
+}
+
+export async function dbAll<T>(
+  statement: string,
+  ...values: SQLQueryBindings[]
+): Promise<T[]> {
+  if (postgres) return (await postgresQuery(statement, values)).rows as T[]
+  const query = () => db.prepare(statement).all(...values) as T[]
+  if (sqliteTransaction.getStore()) return query()
+  const release = await acquireSqliteQueue()
+  try {
+    return query()
+  } finally {
+    release()
+  }
+}
+
+export async function dbGet<T>(
+  statement: string,
+  ...values: SQLQueryBindings[]
+): Promise<T | null> {
+  if (postgres) {
+    const result = await postgresQuery(statement, values)
+    return (result.rows[0] as T | undefined) ?? null
+  }
+  const query = () => (db.prepare(statement).get(...values) as T | undefined) ?? null
+  if (sqliteTransaction.getStore()) return query()
+  const release = await acquireSqliteQueue()
+  try {
+    return query()
+  } finally {
+    release()
+  }
+}
+
+export async function dbRun(
+  statement: string,
+  ...values: SQLQueryBindings[]
+): Promise<void> {
+  if (postgres) {
+    await postgresQuery(statement, values)
+    return
+  }
+  const query = () => {
+    db.prepare(statement).run(...values)
+  }
+  if (sqliteTransaction.getStore()) {
+    query()
+    return
+  }
+  const release = await acquireSqliteQueue()
+  try {
+    query()
+  } finally {
+    release()
+  }
+}
+
+export async function dbTransaction<T>(work: () => Promise<T>): Promise<T> {
+  if (postgres) {
+    const nested = postgresTransaction.getStore()
+    if (nested) return work()
+    const client = await postgres.connect()
+    try {
+      await client.query('BEGIN')
+      return await postgresTransaction.run(client, async () => {
+        try {
+          const result = await work()
+          await client.query('COMMIT')
+          return result
+        } catch (error) {
+          await client.query('ROLLBACK')
+          throw error
+        }
+      })
+    } finally {
+      client.release()
+    }
+  }
+
+  const release = await acquireSqliteQueue()
+  db.exec('BEGIN')
+  try {
+    const result = await sqliteTransaction.run(true, work)
+    db.exec('COMMIT')
+    return result
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  } finally {
+    release()
+  }
+}
+
+export async function getVersion(): Promise<number> {
+  const row = await dbGet<{ value: string }>("SELECT value FROM meta WHERE key = 'version'")
   return row ? Number(row.value) : 0
 }
 
@@ -175,11 +404,12 @@ export function onVersionChange(listener: (version: number) => void): void {
   versionListener = listener
 }
 
-export function bumpVersion(): number {
-  const next = getVersion() + 1
-  db.prepare(
+export async function bumpVersion(): Promise<number> {
+  const next = (await getVersion()) + 1
+  await dbRun(
     "INSERT INTO meta (key, value) VALUES ('version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-  ).run(String(next))
+    String(next),
+  )
   versionListener?.(next)
   return next
 }
@@ -224,6 +454,7 @@ interface FileRow {
   size: number
   owner_id: string
   room_id: string | null
+  blob_path: string | null
 }
 
 interface SubmissionRow {
@@ -242,48 +473,50 @@ function toAttachment(file: FileRow | null): TaskAttachment | undefined {
     id: file.id,
     name: file.name,
     type: file.type,
-    size: file.size,
+    size: Number(file.size),
     url: `/api/files/${file.id}`,
   }
 }
 
-function fileById(id: string | null): FileRow | null {
+async function fileById(id: string | null): Promise<FileRow | null> {
   if (!id) return null
-  return (db
-    .prepare('SELECT id, name, type, size, owner_id, room_id FROM files WHERE id = ?')
-    .get(id) as FileRow | null)
+  return dbGet<FileRow>(
+    'SELECT id, name, type, size, owner_id, room_id, blob_path FROM files WHERE id = ?',
+    id,
+  )
 }
 
-function submissionsFor(taskId: string): TaskSubmission[] {
-  const rows = db
-    .prepare(
-      `SELECT s.id, s.member_id, s.at, s.file_id, f.name, f.type, f.size
-       FROM submissions s JOIN files f ON f.id = s.file_id
-       WHERE s.task_id = ? ORDER BY s.at`,
-    )
-    .all(taskId) as SubmissionRow[]
+async function submissionsFor(taskId: string): Promise<TaskSubmission[]> {
+  const rows = await dbAll<SubmissionRow>(
+    `SELECT s.id, s.member_id, s.at, s.file_id, f.name, f.type, f.size
+     FROM submissions s JOIN files f ON f.id = s.file_id
+     WHERE s.task_id = ? ORDER BY s.at`,
+    taskId,
+  )
 
   return rows.map((row) => ({
     id: row.id,
     memberId: row.member_id,
     name: row.name,
     type: row.type,
-    size: row.size,
+    size: Number(row.size),
     at: row.at,
     url: `/api/files/${row.file_id}`,
   }))
 }
 
-function revisionsFor(taskId: string): TaskRevision[] {
-  return db
-    .prepare('SELECT id, note, by, at FROM revisions WHERE task_id = ? ORDER BY at DESC')
-    .all(taskId) as TaskRevision[]
+async function revisionsFor(taskId: string): Promise<TaskRevision[]> {
+  return dbAll<TaskRevision>(
+    'SELECT id, note, by, at FROM revisions WHERE task_id = ? ORDER BY at DESC',
+    taskId,
+  )
 }
 
-function commentsFor(taskId: string): TaskComment[] {
-  const rows = db
-    .prepare('SELECT id, member_id, body, at FROM comments WHERE task_id = ? ORDER BY at')
-    .all(taskId) as { id: string; member_id: string; body: string; at: string }[]
+async function commentsFor(taskId: string): Promise<TaskComment[]> {
+  const rows = await dbAll<{ id: string; member_id: string; body: string; at: string }>(
+    'SELECT id, member_id, body, at FROM comments WHERE task_id = ? ORDER BY at',
+    taskId,
+  )
   return rows.map((row) => ({
     id: row.id,
     memberId: row.member_id,
@@ -301,19 +534,25 @@ function parseRevision(raw: string | null): TaskRevision | undefined {
   }
 }
 
-function taskFromRow(row: TaskRow): Task {
+async function taskFromRow(row: TaskRow): Promise<Task> {
   let assignees: string[] = []
   try {
     assignees = JSON.parse(row.assignees) as string[]
   } catch {
     assignees = []
   }
+  const [attachment, submissions, revisions, comments] = await Promise.all([
+    fileById(row.attachment_id),
+    submissionsFor(row.id),
+    revisionsFor(row.id),
+    commentsFor(row.id),
+  ])
   return {
     id: row.id,
     title: row.title,
     description: row.description ?? undefined,
-    attachment: toAttachment(fileById(row.attachment_id)),
-    submissions: submissionsFor(row.id),
+    attachment: toAttachment(attachment),
+    submissions,
     category: row.category,
     priority: row.priority,
     assignees,
@@ -323,37 +562,39 @@ function taskFromRow(row: TaskRow): Task {
     completedAt: row.completed_at ?? undefined,
     createdAt: row.created_at,
     revision: parseRevision(row.revision),
-    revisions: revisionsFor(row.id),
-    comments: commentsFor(row.id),
+    revisions,
+    comments,
   }
 }
 
-export function roomTasks(roomId: string): Task[] {
-  const rows = db
-    .prepare('SELECT * FROM tasks WHERE room_id = ? AND deleted_at IS NULL ORDER BY rowid')
-    .all(roomId) as TaskRow[]
-  return rows.map(taskFromRow)
+export async function roomTasks(roomId: string): Promise<Task[]> {
+  const order = postgres ? 'position' : 'rowid'
+  const rows = await dbAll<TaskRow>(
+    `SELECT * FROM tasks WHERE room_id = ? AND deleted_at IS NULL ORDER BY ${order}`,
+    roomId,
+  )
+  return Promise.all(rows.map(taskFromRow))
 }
 
-export function roomById(roomId: string): RoomRow | null {
-  return (db.prepare('SELECT * FROM rooms WHERE id = ?').get(roomId) as RoomRow | null) ?? null
+export function roomById(roomId: string): Promise<RoomRow | null> {
+  return dbGet<RoomRow>('SELECT * FROM rooms WHERE id = ?', roomId)
 }
 
-export function isRoomMember(roomId: string, memberId: string): boolean {
+export async function isRoomMember(roomId: string, memberId: string): Promise<boolean> {
   return Boolean(
-    db
-      .prepare('SELECT 1 FROM room_members WHERE room_id = ? AND member_id = ?')
-      .get(roomId, memberId),
+    await dbGet('SELECT 1 FROM room_members WHERE room_id = ? AND member_id = ?', roomId, memberId),
   )
 }
 
-function roomFromRow(row: RoomRow): Room {
-  const memberIds = (
-    db
-      .prepare('SELECT member_id FROM room_members WHERE room_id = ? ORDER BY rowid')
-      .all(row.id) as { member_id: string }[]
-  ).map((entry) => entry.member_id)
-
+async function roomFromRow(row: RoomRow): Promise<Room> {
+  const order = postgres ? 'position' : 'rowid'
+  const [members, tasks] = await Promise.all([
+    dbAll<{ member_id: string }>(
+      `SELECT member_id FROM room_members WHERE room_id = ? ORDER BY ${order}`,
+      row.id,
+    ),
+    roomTasks(row.id),
+  ])
   return {
     id: row.id,
     title: row.title,
@@ -362,28 +603,27 @@ function roomFromRow(row: RoomRow): Room {
     tone: row.tone,
     deadline: row.deadline,
     ownerId: row.owner_id,
-    memberIds,
-    tasks: roomTasks(row.id),
+    memberIds: members.map((entry) => entry.member_id),
+    tasks,
     createdAt: row.created_at,
   }
 }
 
-export function userRooms(memberId: string): Room[] {
-  const rows = db
-    .prepare(
-      `SELECT r.* FROM rooms r
-       JOIN room_members rm ON rm.room_id = r.id
-       WHERE rm.member_id = ?
-       ORDER BY r.rowid`,
-    )
-    .all(memberId) as RoomRow[]
-  return rows.map(roomFromRow)
+export async function userRooms(memberId: string): Promise<Room[]> {
+  const rows = await dbAll<RoomRow>(
+    `SELECT r.* FROM rooms r
+     JOIN room_members rm ON rm.room_id = r.id
+     WHERE rm.member_id = ?
+     ORDER BY rm.${postgres ? 'position' : 'rowid'}`,
+    memberId,
+  )
+  return Promise.all(rows.map(roomFromRow))
 }
 
-export function directoryMembers(): Member[] {
-  return db
-    .prepare('SELECT id, name, initials, color, role FROM members ORDER BY rowid')
-    .all() as Member[]
+export function directoryMembers(): Promise<Member[]> {
+  return dbAll<Member>(
+    `SELECT id, name, initials, color, role FROM members ORDER BY ${postgres ? 'position' : 'rowid'}`,
+  )
 }
 
 function localToday(): string {
@@ -393,13 +633,12 @@ function localToday(): string {
   ).padStart(2, '0')}`
 }
 
-function eventNotifications(memberId: string): Notification[] {
-  const rows = db
-    .prepare(
-      `SELECT id, kind, title, body, at, room_id AS roomId, task_id AS taskId, read_at AS readAt
-       FROM notifications WHERE member_id = ? ORDER BY at DESC LIMIT 60`,
-    )
-    .all(memberId) as (Omit<Notification, 'read'> & { readAt: string | null })[]
+async function eventNotifications(memberId: string): Promise<Notification[]> {
+  const rows = await dbAll<Omit<Notification, 'read'> & { readAt: string | null }>(
+    `SELECT id, kind, title, body, at, room_id AS roomId, task_id AS taskId, read_at AS readAt
+     FROM notifications WHERE member_id = ? ORDER BY at DESC LIMIT 60`,
+    memberId,
+  )
   return rows.map(({ readAt, ...row }) => ({ ...row, read: Boolean(readAt) }))
 }
 
@@ -446,9 +685,8 @@ function reminderNotifications(memberId: string, rooms: Room[]): Notification[] 
 }
 
 /** State is always scoped to the signed-in member so rooms never leak. */
-export function buildState(memberId: string | null): AppState {
-  const version = getVersion()
-  const members = directoryMembers()
+export async function buildState(memberId: string | null): Promise<AppState> {
+  const [version, members] = await Promise.all([getVersion(), directoryMembers()])
 
   if (!memberId) {
     return {
@@ -462,22 +700,20 @@ export function buildState(memberId: string | null): AppState {
     }
   }
 
-  const accounts = db
-    .prepare('SELECT id, member_id AS memberId, email, username FROM accounts WHERE member_id = ?')
-    .all(memberId) as AppState['accounts']
-
-  const logs = db
-    .prepare(
+  const [accounts, logs, rooms, storedNotifications] = await Promise.all([
+    dbAll<AppState['accounts'][number]>(
+      'SELECT id, member_id AS memberId, email, username FROM accounts WHERE member_id = ?',
+      memberId,
+    ),
+    dbAll<LogEntry>(
       `SELECT id, user_id AS userId, room_id AS roomId, action, detail, at, tone
        FROM logs WHERE user_id = ? ORDER BY at DESC LIMIT 200`,
-    )
-    .all(memberId) as LogEntry[]
-
-  const rooms = userRooms(memberId)
-  const notifications = [
-    ...reminderNotifications(memberId, rooms),
-    ...eventNotifications(memberId),
-  ]
+      memberId,
+    ),
+    userRooms(memberId),
+    eventNotifications(memberId),
+  ])
+  const notifications = [...reminderNotifications(memberId, rooms), ...storedNotifications]
 
   return {
     version,
