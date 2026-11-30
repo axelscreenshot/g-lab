@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite'
 import { mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import type {
   AppState,
   Category,
@@ -18,7 +18,10 @@ import type {
   Tone,
 } from '../src/types'
 
-export const DATA_DIR = join(import.meta.dir, 'data')
+// Tests point this at a throwaway folder so they never touch the demo board.
+export const DATA_DIR = process.env.GLAB_DATA_DIR
+  ? resolve(process.env.GLAB_DATA_DIR)
+  : join(import.meta.dir, 'data')
 export const UPLOAD_DIR = join(DATA_DIR, 'uploads')
 mkdirSync(UPLOAD_DIR, { recursive: true })
 

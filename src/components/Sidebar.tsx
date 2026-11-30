@@ -16,7 +16,6 @@ export type Page = 'hub' | 'workspace' | 'activity'
 export function Sidebar({
   page,
   rooms,
-  members,
   currentUser,
   currentRoomId,
   onNavigate,
@@ -26,7 +25,6 @@ export function Sidebar({
 }: {
   page: Page
   rooms: Room[]
-  members: Member[]
   currentUser: Member
   currentRoomId: string | null
   onNavigate: (page: Page) => void
@@ -69,7 +67,7 @@ export function Sidebar({
         <img src="/glab-logo.png" alt="G-Lab" className="size-9 object-contain" />
         <div>
           <div className="text-[15px] font-extrabold tracking-tight text-slate-900">G-Lab</div>
-          <div className="text-[9px] font-semibold uppercase tracking-[.17em] text-slate-400">
+          <div className="text-[11px] font-semibold uppercase tracking-[.17em] text-slate-400">
             Smart workspace
           </div>
         </div>
@@ -138,7 +136,7 @@ export function Sidebar({
                   )
                 })}
                 {rooms.length === 0 && (
-                  <p className="px-2 py-2 text-[10px] text-slate-400">No rooms yet.</p>
+                  <p className="px-2 py-2 text-xs text-slate-400">No rooms yet.</p>
                 )}
               </div>
             </div>
@@ -168,7 +166,7 @@ export function Sidebar({
           <Avatar member={currentUser} size="lg" />
           <div className="min-w-0 flex-1">
             <p className="truncate text-[11px] font-bold text-slate-800">{currentUser.name}</p>
-            <p className="truncate text-[8px] font-bold uppercase tracking-[.12em] text-slate-400">
+            <p className="truncate text-[10px] font-bold uppercase tracking-[.12em] text-slate-400">
               {currentUser.role}
             </p>
           </div>

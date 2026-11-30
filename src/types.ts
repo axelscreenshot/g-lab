@@ -96,6 +96,17 @@ export interface Task {
   comments?: TaskComment[]
 }
 
+/** A proposed task returned by the server-side Gemini planner. */
+export interface AiTaskProposal {
+  title: string
+  description: string
+  category: Category
+  priority: Priority
+  points: number
+  assigneeIds: string[]
+  due: string
+}
+
 export interface Room {
   id: string
   title: string
@@ -138,5 +149,7 @@ export interface ApiResponse {
   roomId?: string
   devCode?: string
   file?: TaskAttachment
+  tasks?: AiTaskProposal[]
+  model?: string
   undo?: { taskId: string; title: string; expiresAt: string }
 }

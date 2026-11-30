@@ -9,6 +9,23 @@ export function canEditTask(isLeader: boolean, memberId?: string | null): boolea
   return Boolean(memberId && isLeader)
 }
 
+/** Mirrors server canSetTaskStatus for drag & drop and bulk moves. */
+export function canSetTaskStatus(
+  isLeader: boolean,
+  isAssignee: boolean,
+  status: Status,
+  nextStatus: Status,
+  hasSubmission: boolean,
+): boolean {
+  if (nextStatus === status) return true
+  if (nextStatus === 'done') return isLeader && status === 'approval'
+  if (nextStatus === 'approval') {
+    return (isLeader || isAssignee) && status === 'progress' && hasSubmission
+  }
+  if (status === 'approval' || status === 'done') return isLeader
+  return isLeader || isAssignee
+}
+
 export function canDeleteTask(
   isLeader: boolean,
   assignees: string[],

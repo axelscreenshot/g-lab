@@ -8,15 +8,27 @@ deploy/
 # Local project data: SQLite database, WAL/SHM files and uploaded attachments.
 # The server recreates the demo database and seed files on first run.
 server/data/
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
 
 # Environment files and secrets (keep .env.example if you add one)
 .env
 .env.*
 !.env.example
+*.pem
 
 # Logs
 *.log
 .dev-server.log
+
+# Test output and throwaway databases
+.test-data/
+test-results/
+playwright-report/
+blob-report/
 
 # Tooling caches
 .vite/
@@ -31,6 +43,9 @@ package-lock.json
 # Freebuff workspace metadata and chat attachments
 .freebuff/
 .cloud-attachments/
+
+# Vercel local project metadata
+.vercel/
 
 # Editor and OS files
 .vscode/

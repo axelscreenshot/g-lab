@@ -53,7 +53,7 @@ export function NotificationsModal({
         reminders.length + unreadEvents.length > 0
           ? `${reminders.length + unreadEvents.length} item${
               reminders.length + unreadEvents.length === 1 ? '' : 's'
-            } need your attention`
+            } ${reminders.length + unreadEvents.length === 1 ? 'needs' : 'need'} your attention`
           : 'You are all caught up.'
       }
       width="lg"
@@ -77,7 +77,7 @@ export function NotificationsModal({
     >
       {reminders.length > 0 && (
         <section>
-          <p className="text-[9px] font-bold uppercase tracking-[.12em] text-slate-400">
+          <p className="text-[11px] font-bold uppercase tracking-[.12em] text-slate-400">
             Needs attention
           </p>
           <div className="mt-2 space-y-2">
@@ -89,7 +89,7 @@ export function NotificationsModal({
       )}
 
       <section className={reminders.length ? 'mt-5' : ''}>
-        <p className="text-[9px] font-bold uppercase tracking-[.12em] text-slate-400">
+        <p className="text-[11px] font-bold uppercase tracking-[.12em] text-slate-400">
           Activity
         </p>
         <div className="mt-2 space-y-2">
@@ -128,10 +128,10 @@ function NotificationRow({ item, onOpen }: { item: Notification; onOpen: () => v
           <span className="truncate text-[11px] font-bold text-slate-800">{item.title}</span>
           {unread && <span className="size-1.5 shrink-0 bg-teal-500" aria-label="Unread" />}
         </span>
-        <span className="mt-0.5 block text-[10px] leading-relaxed text-slate-500">
+        <span className="mt-0.5 block text-xs leading-relaxed text-slate-500">
           {item.body}
         </span>
-        <span className="mt-1 flex items-center gap-1.5 text-[8px] font-bold uppercase tracking-[.1em] text-slate-400">
+        <span className="mt-1 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-[.1em] text-slate-400">
           {meta.label}
           <span className="text-slate-300">·</span>
           {timeLabel(item.at)}

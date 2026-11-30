@@ -36,7 +36,7 @@ export function TopBar({
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/85 backdrop-blur">
       {page === 'workspace' && room ? (
-        <div className="flex items-center justify-between gap-3 px-5 py-3.5 sm:px-8">
+        <div className="flex items-center justify-between gap-3 px-5 py-4 sm:px-8">
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
@@ -53,7 +53,7 @@ export function TopBar({
                   type="button"
                   onClick={onCopyCode}
                   title="Copy room code"
-                  className="flex items-center gap-1 text-[9px] font-semibold uppercase tracking-[.12em] text-slate-400 transition hover:text-teal-700"
+                  className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-[.12em] text-slate-400 transition hover:text-teal-700"
                 >
                   {room.code}
                   <Copy size={9} />
@@ -63,7 +63,6 @@ export function TopBar({
           </div>
 
           <div className="flex items-center gap-2">
-            <InboxButton unreadCount={unreadCount} onOpen={onOpenInbox} />
             <button
               type="button"
               onClick={onOpenMembers}
@@ -72,6 +71,8 @@ export function TopBar({
             >
               <AvatarStack members={roomMembers} max={4} size="md" />
             </button>
+            {/* Always last so the bell stays pinned to the right edge. */}
+            <InboxButton unreadCount={unreadCount} onOpen={onOpenInbox} />
           </div>
         </div>
       ) : (
@@ -81,10 +82,14 @@ export function TopBar({
           </h1>
 
           <div className="flex items-center gap-2">
-            <InboxButton unreadCount={unreadCount} onOpen={onOpenInbox} />
             {page === 'hub' && (
               <>
-                <button type="button" onClick={onOpenJoin} className="secondary-btn">
+                <button
+                  type="button"
+                  onClick={onOpenJoin}
+                  aria-label="Join room"
+                  className="secondary-btn"
+                >
                   <UserPlus size={14} />
                   <span className="hidden sm:inline">Join room</span>
                 </button>
@@ -103,6 +108,8 @@ export function TopBar({
             >
               <LogOut size={15} />
             </button>
+            {/* Always last so the bell stays pinned to the right edge. */}
+            <InboxButton unreadCount={unreadCount} onOpen={onOpenInbox} />
           </div>
         </div>
       )}
@@ -117,11 +124,11 @@ function InboxButton({ unreadCount, onOpen }: { unreadCount: number; onOpen: () 
       onClick={onOpen}
       aria-label={`Notifications${unreadCount ? `, ${unreadCount} unread` : ''}`}
       title="Notifications"
-      className="relative grid size-8 place-items-center border border-slate-200 bg-white text-slate-500 transition hover:border-teal-300 hover:text-teal-700"
+      className="relative grid size-8 shrink-0 place-items-center border border-slate-200 bg-white text-slate-500 transition hover:border-teal-300 hover:text-teal-700"
     >
       <Bell size={15} />
       {unreadCount > 0 && (
-        <span className="absolute -right-1.5 -top-1.5 grid min-w-[16px] place-items-center rounded-full bg-rose-500 px-1 text-[9px] font-bold leading-4 text-white">
+        <span className="absolute -right-1.5 -top-1.5 grid min-w-[16px] place-items-center rounded-full bg-rose-500 px-1 text-[11px] font-bold leading-4 text-white">
           {unreadCount > 9 ? '9+' : unreadCount}
         </span>
       )}

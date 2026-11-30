@@ -70,6 +70,22 @@ export function canLeaveRoom(isLeader: boolean): boolean {
   return !isLeader
 }
 
+export function canSetTaskStatus(context: TaskContext, nextStatus: Status): boolean {
+  if (nextStatus === context.status) return true
+  // Only the leader approves submitted work, and only from the approval queue.
+  if (nextStatus === 'done') return context.isLeader && context.status === 'approval'
+  if (nextStatus === 'approval') {
+    return (
+      (context.isLeader || context.isAssignee) &&
+      context.status === 'progress' &&
+      context.hasSubmission
+    )
+  }
+  // Reopening approved or submitted work is a leader decision.
+  if (context.status === 'approval' || context.status === 'done') return context.isLeader
+  return context.isLeader || context.isAssignee
+}
+
 export function canMoveTask(
   context: TaskContext,
   direction: -1 | 1,

@@ -76,6 +76,12 @@ export const api = {
   addTask: (roomId: string, draft: TaskDraft) =>
     request(`/api/rooms/${encodeURIComponent(roomId)}/tasks`, jsonRequest('POST', draft)),
 
+  splitTasks: (roomId: string, input: { notes: string; count: number }) =>
+    request(
+      `/api/rooms/${encodeURIComponent(roomId)}/ai/split`,
+      jsonRequest('POST', input),
+    ),
+
   updateTask: (taskId: string, patch: TaskPatch) =>
     request(`/api/tasks/${encodeURIComponent(taskId)}`, jsonRequest('PATCH', patch)),
 
@@ -84,6 +90,15 @@ export const api = {
 
   moveTask: (taskId: string, direction: -1 | 1) =>
     request(`/api/tasks/${encodeURIComponent(taskId)}/move`, jsonRequest('POST', { direction })),
+
+  setTaskStatus: (taskId: string, status: string) =>
+    request(`/api/tasks/${encodeURIComponent(taskId)}/status`, jsonRequest('POST', { status })),
+
+  importRoom: (roomId: string, tasks: unknown[]) =>
+    request(`/api/rooms/${encodeURIComponent(roomId)}/import`, jsonRequest('POST', { tasks })),
+
+  resetRoom: (roomId: string) =>
+    request(`/api/rooms/${encodeURIComponent(roomId)}/reset`, { method: 'POST' }),
 
   submitForApproval: (taskId: string) =>
     request(`/api/tasks/${encodeURIComponent(taskId)}/submit`, { method: 'POST' }),

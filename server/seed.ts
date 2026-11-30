@@ -15,7 +15,7 @@ const WALKTHROUGH_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="960" hei
   <text x="88" y="154" font-family="Arial, sans-serif" font-size="16" fill="#64748b">G-Lab · Software Engineering Final Report</text>
   <line x1="88" y1="186" x2="872" y2="186" stroke="#e2e8f0"/>
   <text x="88" y="238" font-family="Arial, sans-serif" font-size="18" font-weight="700" fill="#0d9488">01  Leader plans the work</text>
-  <text x="88" y="268" font-family="Arial, sans-serif" font-size="14" fill="#475569">Create tasks manually or use the mock AI split to balance the workload.</text>
+  <text x="88" y="268" font-family="Arial, sans-serif" font-size="14" fill="#475569">Create tasks manually or use the Gemini-assisted split to balance the workload.</text>
   <text x="88" y="322" font-family="Arial, sans-serif" font-size="18" font-weight="700" fill="#0d9488">02  Members move work forward</text>
   <text x="88" y="352" font-family="Arial, sans-serif" font-size="14" fill="#475569">Attach the finished file, then submit the task for approval.</text>
   <text x="88" y="406" font-family="Arial, sans-serif" font-size="18" font-weight="700" fill="#0d9488">03  Leader reviews and approves</text>
@@ -172,6 +172,244 @@ const ROOMS: SeedRoom[] = [
     ],
   },
 ]
+
+const DEMO_TEAM_ROOM: SeedRoom = {
+  id: 'room-team-demo',
+  title: 'Campus Event App',
+  description:
+    'Dummy four-person project: Rafael leads Yosua, Axel and Ihsan to ship a campus event discovery app.',
+  code: 'GLAB-TEAM',
+  tone: 'rose',
+  deadlineOffset: 12,
+  ownerId: 'rafael',
+  memberIds: ['rafael', 'yosua', 'axel', 'ihsan'],
+  tasks: [
+    {
+      title: 'Build event list screen',
+      category: 'CODE',
+      priority: 'high',
+      assignees: ['ihsan'],
+      dueOffset: 3,
+      points: 5,
+      status: 'progress',
+      description: 'Implement the scrollable event feed with category chips and search.',
+    },
+    {
+      title: 'Design event detail page',
+      category: 'DESIGN',
+      priority: 'med',
+      assignees: ['yosua'],
+      dueOffset: 1,
+      points: 4,
+      status: 'progress',
+      description: 'Cover cover image, schedule, location and the register button states.',
+    },
+    {
+      title: 'Registration form validation',
+      category: 'CODE',
+      priority: 'med',
+      assignees: ['ihsan', 'rafael'],
+      dueOffset: 5,
+      points: 3,
+      status: 'approval',
+      description: 'Email format, duplicate registration guard and waitlist confirmation.',
+      submission: true,
+    },
+    {
+      title: 'Define event categories',
+      category: 'DOCS',
+      priority: 'high',
+      assignees: ['axel'],
+      dueOffset: 2,
+      points: 3,
+      status: 'todo',
+      description: 'Pick the five categories students will browse during the demo.',
+    },
+    {
+      title: 'Write onboarding copy',
+      category: 'DOCS',
+      priority: 'low',
+      assignees: ['rafael'],
+      dueOffset: 4,
+      points: 2,
+      status: 'todo',
+    },
+    {
+      title: 'QA checklist for demo day',
+      category: 'DOCS',
+      priority: 'med',
+      assignees: ['axel', 'rafael'],
+      dueOffset: 7,
+      points: 3,
+      status: 'todo',
+    },
+    {
+      title: 'User interview summary',
+      category: 'DOCS',
+      priority: 'low',
+      assignees: ['axel'],
+      dueOffset: -5,
+      points: 2,
+      status: 'done',
+      completedDaysAgo: 6,
+    },
+    {
+      title: 'Brand palette & type scale',
+      category: 'DESIGN',
+      priority: 'med',
+      assignees: ['yosua'],
+      dueOffset: -3,
+      points: 3,
+      status: 'done',
+      completedDaysAgo: 4,
+    },
+    {
+      title: 'Project setup & repo',
+      category: 'CODE',
+      priority: 'low',
+      assignees: ['ihsan'],
+      dueOffset: -8,
+      points: 1,
+      status: 'done',
+      completedDaysAgo: 8,
+    },
+    {
+      title: 'Kickoff agenda & roles',
+      category: 'DOCS',
+      priority: 'med',
+      assignees: ['rafael'],
+      dueOffset: -7,
+      points: 2,
+      status: 'done',
+      completedDaysAgo: 7,
+    },
+  ],
+}
+
+const DEMO_TEAM_BRIEF = `Registration validation notes\n\n- Email format check\n- Duplicate registration guard\n- Waitlist confirmation copy\n- Success state for the demo flow\n`
+
+/**
+ * Adds the four-person sample project once. A meta flag keeps it from coming
+ * back after the leader deletes the room.
+ */
+export function ensureDemoTeamRoom() {
+  const seeded = db
+    .prepare("SELECT value FROM meta WHERE key = 'demo-team-seeded'")
+    .get() as { value: string } | null
+  if (seeded) return
+
+  const existing = db.prepare('SELECT 1 FROM rooms WHERE id = ?').get(DEMO_TEAM_ROOM.id)
+  if (existing) {
+    db.prepare(
+      "INSERT INTO meta (key, value) VALUES ('demo-team-seeded', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    ).run()
+    return
+  }
+
+  const now = Date.now()
+  const walkthroughId = 'file-demo-team-brief'
+  writeFileSync(join(UPLOAD_DIR, walkthroughId), DEMO_TEAM_BRIEF)
+
+  const insertRoom = db.prepare(
+    'INSERT INTO rooms (id, title, description, code, tone, deadline, owner_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+  )
+  const insertRoomMember = db.prepare(
+    'INSERT INTO room_members (room_id, member_id) VALUES (?, ?)',
+  )
+  const insertTask = db.prepare(
+    `INSERT INTO tasks (id, room_id, title, description, category, priority, assignees, due, points, status, completed_at, created_at, attachment_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+  )
+  const insertFile = db.prepare(
+    'INSERT INTO files (id, name, type, size, owner_id, room_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+  )
+  const insertSubmission = db.prepare(
+    'INSERT INTO submissions (id, task_id, member_id, file_id, at) VALUES (?, ?, ?, ?, ?)',
+  )
+  const insertLog = db.prepare(
+    'INSERT INTO logs (id, user_id, room_id, action, detail, at, tone) VALUES (?, ?, ?, ?, ?, ?, ?)',
+  )
+
+  db.transaction(() => {
+    insertRoom.run(
+      DEMO_TEAM_ROOM.id,
+      DEMO_TEAM_ROOM.title,
+      DEMO_TEAM_ROOM.description,
+      DEMO_TEAM_ROOM.code,
+      DEMO_TEAM_ROOM.tone,
+      addDays(DEMO_TEAM_ROOM.deadlineOffset),
+      DEMO_TEAM_ROOM.ownerId,
+      new Date(now - 7 * DAY).toISOString(),
+    )
+    for (const memberId of DEMO_TEAM_ROOM.memberIds) {
+      insertRoomMember.run(DEMO_TEAM_ROOM.id, memberId)
+    }
+
+    DEMO_TEAM_ROOM.tasks.forEach((task, index) => {
+      const taskId = `demo-team-task-${index + 1}`
+      insertTask.run(
+        taskId,
+        DEMO_TEAM_ROOM.id,
+        task.title,
+        task.description ?? null,
+        task.category,
+        task.priority,
+        JSON.stringify(task.assignees),
+        addDays(task.dueOffset),
+        task.points,
+        task.status,
+        task.status === 'done'
+          ? new Date(now - (task.completedDaysAgo ?? 0) * DAY).toISOString()
+          : null,
+        new Date(now - 6 * DAY).toISOString(),
+      )
+
+      if (task.submission) {
+        insertFile.run(
+          walkthroughId,
+          'registration-validation-notes.txt',
+          'text/plain',
+          Buffer.byteLength(DEMO_TEAM_BRIEF),
+          'ihsan',
+          DEMO_TEAM_ROOM.id,
+          new Date(now - 2 * DAY).toISOString(),
+        )
+        insertSubmission.run(
+          'demo-team-sub-1',
+          taskId,
+          'ihsan',
+          walkthroughId,
+          new Date(now - 2 * DAY).toISOString(),
+        )
+      }
+    })
+
+    insertLog.run(
+      'demo-team-log-1',
+      'rafael',
+      DEMO_TEAM_ROOM.id,
+      'Created Campus Event App',
+      'Kicked off a four-person project with Yosua, Axel and Ihsan.',
+      new Date(now - 7 * DAY).toISOString(),
+      'comment',
+    )
+    insertLog.run(
+      'demo-team-log-2',
+      'rafael',
+      DEMO_TEAM_ROOM.id,
+      'Planned the first sprint',
+      'Split research, design and build work across the team.',
+      new Date(now - 6 * DAY).toISOString(),
+      'progress',
+    )
+
+    db.prepare(
+      "INSERT INTO meta (key, value) VALUES ('demo-team-seeded', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    ).run()
+  })()
+
+  bumpVersion()
+}
 
 export function seedIfEmpty() {
   const existing = db.prepare('SELECT COUNT(*) AS count FROM members').get() as { count: number }
