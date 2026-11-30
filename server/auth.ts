@@ -1,5 +1,5 @@
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
-import { db } from './db'
+import { dbGet, dbRun } from './db'
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const RESET_TTL_MS = 15 * 60 * 1000
@@ -25,9 +25,9 @@ function cookieValue(request: Request, name: string): string | null {
   return null
 }
 
-export function createSession(memberId: string): string {
+export async function createSession(memberId: string): Promise<string> {
   const token = randomBytes(32).toString('hex')
-  db.prepare('INSERT INTO sessions (token, member_id, expires_at) VALUES (?, ?, ?)').run(
+  await dbRun('INSERT INTO sessions (token, member_id, expires_at) VALUES (?, ?, ?)',
     token,
     memberId,
     Date.now() + SESSION_TTL_MS,
@@ -35,22 +35,23 @@ export function createSession(memberId: string): string {
   return token
 }
 
-export function destroySession(request: Request) {
+export async function destroySession(request: Request): Promise<void> {
   const token = cookieValue(request, SESSION_COOKIE)
-  if (token) db.prepare('DELETE FROM sessions WHERE token = ?').run(token)
+  if (token) await dbRun('DELETE FROM sessions WHERE token = ?', token)
 }
 
-export function sessionMember(request: Request): string | null {
+export async function sessionMember(request: Request): Promise<string | null> {
   const token = cookieValue(request, SESSION_COOKIE)
   if (!token) return null
 
-  const row = db
-    .prepare('SELECT member_id, expires_at FROM sessions WHERE token = ?')
-    .get(token) as { member_id: string; expires_at: number } | null
+  const row = await dbGet<{ member_id: string; expires_at: number }>(
+    'SELECT member_id, expires_at FROM sessions WHERE token = ?',
+    token,
+  )
   if (!row) return null
 
-  if (row.expires_at <= Date.now()) {
-    db.prepare('DELETE FROM sessions WHERE token = ?').run(token)
+  if (Number(row.expires_at) <= Date.now()) {
+    await dbRun('DELETE FROM sessions WHERE token = ?', token)
     return null
   }
   return row.member_id
@@ -66,30 +67,35 @@ export function clearedSessionCookie(): string {
   return `${SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`
 }
 
-export function createResetCode(memberId: string): string {
+export async function createResetCode(memberId: string): Promise<string> {
   const code = String(Math.floor(100000 + Math.random() * 900000))
-  db.prepare(
+  await dbRun(
     `INSERT INTO reset_codes (member_id, code, expires_at) VALUES (?, ?, ?)
      ON CONFLICT(member_id) DO UPDATE SET code = excluded.code, expires_at = excluded.expires_at`,
-  ).run(memberId, code, Date.now() + RESET_TTL_MS)
+    memberId,
+    code,
+    Date.now() + RESET_TTL_MS,
+  )
   return code
 }
 
-export function verifyResetCode(memberId: string, code: string): boolean {
-  const row = db
-    .prepare('SELECT code, expires_at FROM reset_codes WHERE member_id = ?')
-    .get(memberId) as { code: string; expires_at: number } | null
-  if (!row || row.expires_at <= Date.now()) return false
+export async function verifyResetCode(memberId: string, code: string): Promise<boolean> {
+  const row = await dbGet<{ code: string; expires_at: number }>(
+    'SELECT code, expires_at FROM reset_codes WHERE member_id = ?',
+    memberId,
+  )
+  if (!row || Number(row.expires_at) <= Date.now()) return false
   return row.code === code
 }
 
-export function clearResetCode(memberId: string) {
-  db.prepare('DELETE FROM reset_codes WHERE member_id = ?').run(memberId)
+export async function clearResetCode(memberId: string): Promise<void> {
+  await dbRun('DELETE FROM reset_codes WHERE member_id = ?', memberId)
 }
 
-export function updatePassword(memberId: string, password: string) {
+export async function updatePassword(memberId: string, password: string): Promise<void> {
   const { salt, hash } = hashPassword(password)
-  db.prepare('UPDATE accounts SET password_hash = ?, salt = ? WHERE member_id = ?').run(
+  await dbRun(
+    'UPDATE accounts SET password_hash = ?, salt = ? WHERE member_id = ?',
     hash,
     salt,
     memberId,

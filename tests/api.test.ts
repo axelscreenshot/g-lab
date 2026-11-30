@@ -199,3 +199,20 @@ describe('backup tools', () => {
     expect(cleared?.tasks).toHaveLength(0)
   })
 })
+
+describe('password reset', () => {
+  test('does not generate or accept reset codes when development reset is disabled', async () => {
+    const request = await post('', '/api/auth/reset/request', {
+      identifier: 'rafaelyosifian@university.edu',
+    })
+    expect(request.status).toBe(503)
+    expect(request.data.devCode).toBeUndefined()
+
+    const confirmation = await post('', '/api/auth/reset/confirm', {
+      identifier: 'rafaelyosifian@university.edu',
+      code: '123456',
+      password: 'changed-password',
+    })
+    expect(confirmation.status).toBe(503)
+  })
+})

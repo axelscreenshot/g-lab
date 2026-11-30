@@ -1,4 +1,5 @@
 import type { ApiResponse, Category, Priority } from '../types'
+import { upload } from '@vercel/blob/client'
 
 export interface TaskDraft {
   title: string
@@ -42,6 +43,25 @@ function jsonRequest(method: string, body: unknown): RequestInit {
 
 function formRequest(body: FormData): RequestInit {
   return { method: 'POST', body }
+}
+
+async function uploadPrivateBlob(file: File, ownerId: string | null): Promise<string> {
+  if (file.size > 8 * 1024 * 1024) {
+    throw new Error('That file is larger than 8 MB. Pick a smaller one.')
+  }
+  if (!ownerId) throw new Error('Sign in first.')
+
+  const safeName = file.name.replace(/[^\w.-]/g, '_').slice(-120) || 'upload'
+  const blob = await upload(
+    `uploads/${ownerId}/${crypto.randomUUID()}-${safeName}`,
+    file,
+    {
+      access: 'private',
+      handleUploadUrl: '/api/blob/upload',
+      contentType: file.type || 'application/octet-stream',
+    },
+  )
+  return blob.pathname
 }
 
 export const api = {
@@ -106,7 +126,21 @@ export const api = {
   requestRevision: (taskId: string, note: string) =>
     request(`/api/tasks/${encodeURIComponent(taskId)}/revision`, jsonRequest('POST', { note })),
 
-  submitWork: (taskId: string, file: File) => {
+  submitWork: async (taskId: string, file: File, ownerId: string | null) => {
+    if (import.meta.env.PROD) {
+      try {
+        const pathname = await uploadPrivateBlob(file, ownerId)
+        return request(
+          `/api/tasks/${encodeURIComponent(taskId)}/submissions`,
+          jsonRequest('POST', { pathname, name: file.name }),
+        )
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : 'Could not upload the file.',
+        }
+      }
+    }
     const form = new FormData()
     form.append('file', file)
     return request(`/api/tasks/${encodeURIComponent(taskId)}/submissions`, formRequest(form))
@@ -148,7 +182,21 @@ export const api = {
     }
   },
 
-  upload: (file: File) => {
+  upload: async (file: File, ownerId: string | null) => {
+    if (import.meta.env.PROD) {
+      try {
+        const pathname = await uploadPrivateBlob(file, ownerId)
+        return request(
+          '/api/uploads',
+          jsonRequest('POST', { name: file.name, pathname }),
+        )
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : 'Could not upload the file.',
+        }
+      }
+    }
     const form = new FormData()
     form.append('file', file)
     return request('/api/uploads', formRequest(form))

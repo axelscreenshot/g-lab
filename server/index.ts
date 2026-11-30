@@ -1,5 +1,6 @@
 import { unlink } from 'node:fs/promises'
 import { join } from 'node:path'
+import type { HandleUploadBody } from '@vercel/blob/client'
 import type {
   Category,
   LogTone,
@@ -26,11 +27,16 @@ import {
   UPLOAD_DIR,
   buildState,
   bumpVersion,
-  db,
+  dbAll,
+  dbGet,
+  dbRun,
+  dbTransaction,
+  initializeDatabase,
   isRoomMember,
   newId,
   onVersionChange,
   roomById,
+  usesNeonDatabase,
 } from './db'
 import {
   canComment,
@@ -40,17 +46,24 @@ import {
   canSetTaskStatus,
   permissions,
 } from './permissions'
-import { ensureDemoTeamRoom, seedIfEmpty } from './seed'
 import { GeminiPlanError, generateTaskPlan, geminiConfigured } from './gemini'
 
-seedIfEmpty()
-ensureDemoTeamRoom()
+await initializeDatabase()
+if (!process.env.VERCEL && !usesNeonDatabase) {
+  const { ensureDemoTeamRoom, seedIfEmpty } = await import('./seed')
+  await seedIfEmpty()
+  await ensureDemoTeamRoom()
+}
 
 const PORT = Number(process.env.GLAB_API_PORT ?? 5175)
 const MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 const DAY = 86_400_000
 const UNDO_WINDOW_MS = 10 * 60 * 1000
 const PRESENCE_TTL_MS = 30_000
+const DEV_PASSWORD_RESET_ENABLED =
+  !process.env.VERCEL &&
+  process.env.NODE_ENV !== 'production' &&
+  process.env.GLAB_DEV_RESET !== '0'
 const STATUS_ORDER: Status[] = ['todo', 'progress', 'approval', 'done']
 const STATUS_LABEL: Record<Status, string> = {
   todo: 'To-do',
@@ -115,6 +128,7 @@ interface FileRow {
   size: number
   owner_id: string
   room_id: string | null
+  blob_path: string | null
 }
 
 function json(data: unknown, status = 200, headers: Record<string, string> = {}) {
@@ -128,8 +142,12 @@ function fail(error: string, status = 400) {
   return json({ ok: false, error }, status)
 }
 
-function okState(memberId: string | null, message?: string, extra: Record<string, unknown> = {}) {
-  return json({ ok: true, message, state: buildState(memberId), ...extra })
+async function okState(
+  memberId: string | null,
+  message?: string,
+  extra: Record<string, unknown> = {},
+) {
+  return json({ ok: true, message, state: await buildState(memberId), ...extra })
 }
 
 async function readBody(request: Request): Promise<Record<string, unknown> | null> {
@@ -172,20 +190,16 @@ function makeInitials(name: string): string {
   return (parts[0][0] + parts[1][0]).toUpperCase()
 }
 
-function nextAvatarColor(): string {
-  const used = new Set(
-    (db.prepare('SELECT color FROM members').all() as { color: string }[]).map((row) => row.color),
-  )
+async function nextAvatarColor(): Promise<string> {
+  const used = new Set((await dbAll<{ color: string }>('SELECT color FROM members')).map((row) => row.color))
   return AVATAR_COLORS.find((color) => !used.has(color)) ?? AVATAR_COLORS[0]
 }
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 
-function generateRoomCode(): string {
+async function generateRoomCode(): Promise<string> {
   const existing = new Set(
-    (db.prepare('SELECT code FROM rooms').all() as { code: string }[]).map((row) =>
-      row.code.toUpperCase(),
-    ),
+    (await dbAll<{ code: string }>('SELECT code FROM rooms')).map((row) => row.code.toUpperCase()),
   )
   for (let attempt = 0; attempt < 60; attempt += 1) {
     let code = 'GLAB-'
@@ -197,38 +211,43 @@ function generateRoomCode(): string {
   return `GLAB-${Date.now().toString(36).slice(-4).toUpperCase()}`
 }
 
-function addLog(
+async function addLog(
   memberId: string,
   roomId: string | null,
   action: string,
   detail: string,
   tone: LogTone,
 ) {
-  db.prepare(
+  await dbRun(
     'INSERT INTO logs (id, user_id, room_id, action, detail, at, tone) VALUES (?, ?, ?, ?, ?, ?, ?)',
-  ).run(newId('log'), memberId, roomId, action, detail, new Date().toISOString(), tone)
-}
-
-function memberRoom(roomId: string, memberId: string): RoomRow | null {
-  const room = roomById(roomId)
-  if (!room || !isRoomMember(roomId, memberId)) return null
-  return room
-}
-
-function taskById(taskId: string): TaskRow | null {
-  return (
-    (db
-      .prepare(
-        'SELECT id, room_id, title, status, revision, attachment_id FROM tasks WHERE id = ? AND deleted_at IS NULL',
-      )
-      .get(taskId) as TaskRow | null) ?? null
+    newId('log'),
+    memberId,
+    roomId,
+    action,
+    detail,
+    new Date().toISOString(),
+    tone,
   )
 }
 
-function taskAssignees(taskId: string): string[] {
-  const row = db.prepare('SELECT assignees FROM tasks WHERE id = ?').get(taskId) as
-    | { assignees: string }
-    | null
+async function memberRoom(roomId: string, memberId: string): Promise<RoomRow | null> {
+  const room = await roomById(roomId)
+  if (!room || !(await isRoomMember(roomId, memberId))) return null
+  return room
+}
+
+function taskById(taskId: string): Promise<TaskRow | null> {
+  return dbGet<TaskRow>(
+    'SELECT id, room_id, title, status, revision, attachment_id FROM tasks WHERE id = ? AND deleted_at IS NULL',
+    taskId,
+  )
+}
+
+async function taskAssignees(taskId: string): Promise<string[]> {
+  const row = await dbGet<{ assignees: string }>(
+    'SELECT assignees FROM tasks WHERE id = ?',
+    taskId,
+  )
   if (!row) return []
   try {
     return JSON.parse(row.assignees) as string[]
@@ -237,32 +256,35 @@ function taskAssignees(taskId: string): string[] {
   }
 }
 
-function memberName(memberId: string): string {
-  const row = db.prepare('SELECT name FROM members WHERE id = ?').get(memberId) as
-    | { name: string }
-    | null
+async function memberName(memberId: string): Promise<string> {
+  const row = await dbGet<{ name: string }>('SELECT name FROM members WHERE id = ?', memberId)
   return row?.name ?? 'A teammate'
 }
 
-function fileById(fileId: string | null): FileRow | null {
+async function fileById(fileId: string | null): Promise<FileRow | null> {
   if (!fileId) return null
-  return (
-    (db
-      .prepare('SELECT id, name, type, size, owner_id, room_id FROM files WHERE id = ?')
-      .get(fileId) as FileRow | null) ?? null
+  return dbGet<FileRow>(
+    'SELECT id, name, type, size, owner_id, room_id, blob_path FROM files WHERE id = ?',
+    fileId,
   )
 }
 
-function taskSubmissions(taskId: string): { id: string; file_id: string }[] {
-  return db
-    .prepare('SELECT id, file_id FROM submissions WHERE task_id = ?')
-    .all(taskId) as { id: string; file_id: string }[]
+function taskSubmissions(taskId: string): Promise<{ id: string; file_id: string }[]> {
+  return dbAll<{ id: string; file_id: string }>(
+    'SELECT id, file_id FROM submissions WHERE task_id = ?',
+    taskId,
+  )
 }
 
 async function deleteStoredFiles(fileIds: string[]) {
   for (const id of fileIds) {
-    db.prepare('DELETE FROM files WHERE id = ?').run(id)
-    await unlink(join(UPLOAD_DIR, id)).catch(() => {})
+    const file = await fileById(id)
+    if (file?.blob_path) {
+      const { del } = await import('@vercel/blob')
+      await del(file.blob_path)
+    }
+    await dbRun('DELETE FROM files WHERE id = ?', id)
+    if (!file?.blob_path) await unlink(join(UPLOAD_DIR, id)).catch(() => {})
   }
 }
 
@@ -277,11 +299,10 @@ interface NotifyInput {
   at?: string
 }
 
-function notifyMember(memberId: string, input: NotifyInput) {
-  db.prepare(
+async function notifyMember(memberId: string, input: NotifyInput) {
+  await dbRun(
     `INSERT INTO notifications (id, member_id, kind, title, body, room_id, task_id, at, read_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-  ).run(
     newId('notif'),
     memberId,
     input.kind,
@@ -293,23 +314,23 @@ function notifyMember(memberId: string, input: NotifyInput) {
   )
 }
 
-function notifyAssignees(
+async function notifyAssignees(
   taskId: string,
   excludeMemberId: string | null,
   input: Omit<NotifyInput, 'taskId'>,
 ) {
-  for (const assignee of taskAssignees(taskId)) {
-    if (assignee !== excludeMemberId) notifyMember(assignee, { ...input, taskId })
+  for (const assignee of await taskAssignees(taskId)) {
+    if (assignee !== excludeMemberId) await notifyMember(assignee, { ...input, taskId })
   }
 }
 
-function notifyLeader(
+async function notifyLeader(
   room: RoomRow,
   excludeMemberId: string | null,
   input: Omit<NotifyInput, 'roomId' | 'taskId'> & { taskId: string },
 ) {
   if (room.owner_id !== excludeMemberId) {
-    notifyMember(room.owner_id, { ...input, roomId: room.id })
+    await notifyMember(room.owner_id, { ...input, roomId: room.id })
   }
 }
 
@@ -404,15 +425,16 @@ async function presencePing(request: Request, memberId: string) {
  */
 async function purgeExpiredDeletions() {
   const cutoff = new Date(Date.now() - UNDO_WINDOW_MS).toISOString()
-  const rows = db
-    .prepare('SELECT id, attachment_id FROM tasks WHERE deleted_at IS NOT NULL AND deleted_at < ?')
-    .all(cutoff) as { id: string; attachment_id: string | null }[]
+  const rows = await dbAll<{ id: string; attachment_id: string | null }>(
+    'SELECT id, attachment_id FROM tasks WHERE deleted_at IS NOT NULL AND deleted_at < ?',
+    cutoff,
+  )
 
   for (const row of rows) {
     const fileIds = new Set<string>()
     if (row.attachment_id) fileIds.add(row.attachment_id)
-    for (const submission of taskSubmissions(row.id)) fileIds.add(submission.file_id)
-    db.prepare('DELETE FROM tasks WHERE id = ?').run(row.id)
+    for (const submission of await taskSubmissions(row.id)) fileIds.add(submission.file_id)
+    await dbRun('DELETE FROM tasks WHERE id = ?', row.id)
     await deleteStoredFiles([...fileIds])
   }
 }
@@ -434,9 +456,16 @@ async function saveUpload(
   const id = newId('file')
   await Bun.write(join(UPLOAD_DIR, id), file)
   const type = file.type || 'application/octet-stream'
-  db.prepare(
-    'INSERT INTO files (id, name, type, size, owner_id, room_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-  ).run(id, file.name, type, file.size, ownerId, roomId, new Date().toISOString())
+  await dbRun(
+    'INSERT INTO files (id, name, type, size, owner_id, room_id, blob_path, created_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)',
+    id,
+    file.name,
+    type,
+    file.size,
+    ownerId,
+    roomId,
+    new Date().toISOString(),
+  )
 
   const attachment: TaskAttachment = {
     id,
@@ -446,6 +475,75 @@ async function saveUpload(
     url: `/api/files/${id}`,
   }
   return { ok: true, file: attachment }
+}
+
+async function saveBlobUpload(
+  pathname: string,
+  name: string,
+  ownerId: string,
+  roomId: string | null,
+): Promise<UploadResult> {
+  if (!pathname.startsWith(`uploads/${ownerId}/`)) {
+    return { ok: false, error: 'That upload does not belong to your account.' }
+  }
+  if (!name.trim() || name.length > 255) {
+    return { ok: false, error: 'The file name is invalid.' }
+  }
+
+  const blobSdk = await import('@vercel/blob')
+  let blob
+  try {
+    blob = await blobSdk.head(pathname)
+  } catch (error) {
+    if (error instanceof blobSdk.BlobNotFoundError) {
+      return { ok: false, error: 'The uploaded file could not be found.' }
+    }
+    throw error
+  }
+  if (blob.size > MAX_UPLOAD_BYTES) {
+    await blobSdk.del(pathname)
+    return { ok: false, error: 'That file is larger than 8 MB. Pick a smaller one.' }
+  }
+
+  const id = newId('file')
+  const type = blob.contentType || 'application/octet-stream'
+  await dbRun(
+    'INSERT INTO files (id, name, type, size, owner_id, room_id, blob_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    id,
+    name,
+    type,
+    blob.size,
+    ownerId,
+    roomId,
+    pathname,
+    new Date().toISOString(),
+  )
+  return {
+    ok: true,
+    file: { id, name, type, size: blob.size, url: `/api/files/${id}` },
+  }
+}
+
+async function prepareBlobUpload(request: Request, memberId: string | null) {
+  if (!memberId) return fail('Sign in first.', 401)
+  try {
+    const { handleUpload } = await import('@vercel/blob/client')
+    const body = (await request.json()) as HandleUploadBody
+    const response = await handleUpload({
+      body,
+      request,
+      onBeforeGenerateToken: async (pathname) => {
+        if (!pathname.startsWith(`uploads/${memberId}/`)) {
+          throw new Error('You can only upload files to your own account.')
+        }
+        return { addRandomSuffix: true, maximumSizeInBytes: MAX_UPLOAD_BYTES }
+      },
+    })
+    return json(response)
+  } catch (error) {
+    console.error('[G-Lab] Blob client upload preparation failed', error)
+    return fail('Could not prepare the cloud upload.', 400)
+  }
 }
 
 const attempts = new Map<string, { count: number; resetAt: number }>()
@@ -486,15 +584,18 @@ async function signIn(request: Request) {
     return fail('Too many attempts. Wait a minute and try again.', 429)
   }
 
-  const account = db
-    .prepare(
-      `SELECT a.member_id, a.password_hash, a.salt, m.name
-       FROM accounts a JOIN members m ON m.id = a.member_id
-       WHERE lower(a.email) = ? OR lower(a.username) = ?`,
-    )
-    .get(identifier, identifier) as
-    | { member_id: string; password_hash: string; salt: string; name: string }
-    | null
+  const account = await dbGet<{
+    member_id: string
+    password_hash: string
+    salt: string
+    name: string
+  }>(
+    `SELECT a.member_id, a.password_hash, a.salt, m.name
+     FROM accounts a JOIN members m ON m.id = a.member_id
+     WHERE lower(a.email) = ? OR lower(a.username) = ?`,
+    identifier,
+    identifier,
+  )
 
   if (!account) return fail('We could not find that account.')
   if (!verifyPassword(password, account.salt, account.password_hash)) {
@@ -503,12 +604,12 @@ async function signIn(request: Request) {
   }
 
   attempts.delete(key)
-  const token = createSession(account.member_id)
+  const token = await createSession(account.member_id)
   return json(
     {
       ok: true,
       message: `Welcome back, ${account.name}!`,
-      state: buildState(account.member_id),
+      state: await buildState(account.member_id),
     },
     200,
     { 'set-cookie': sessionCookie(token) },
@@ -530,34 +631,43 @@ async function signUp(request: Request) {
   }
   if (password.length < 6) return fail('Password needs at least 6 characters.')
 
-  const duplicate = db
-    .prepare('SELECT 1 FROM accounts WHERE lower(email) = ? OR lower(username) = ?')
-    .get(email, username)
+  const duplicate = await dbGet(
+    'SELECT 1 FROM accounts WHERE lower(email) = ? OR lower(username) = ?',
+    email,
+    username,
+  )
   if (duplicate) return fail('That email or username is already registered.')
 
   const memberId = newId('member')
   const { salt, hash } = hashPassword(password)
 
-  db.transaction(() => {
-    db.prepare('INSERT INTO members (id, name, initials, color, role) VALUES (?, ?, ?, ?, ?)').run(
+  await dbTransaction(async () => {
+    await dbRun(
+      'INSERT INTO members (id, name, initials, color, role) VALUES (?, ?, ?, ?, ?)',
       memberId,
       name,
       makeInitials(name),
-      nextAvatarColor(),
+      await nextAvatarColor(),
       'Member',
     )
-    db.prepare(
+    await dbRun(
       'INSERT INTO accounts (id, member_id, email, username, password_hash, salt) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run(newId('acc'), memberId, email, username, hash, salt)
-  })()
+      newId('acc'),
+      memberId,
+      email,
+      username,
+      hash,
+      salt,
+    )
+  })
 
-  const token = createSession(memberId)
-  bumpVersion()
+  const token = await createSession(memberId)
+  await bumpVersion()
   return json(
     {
       ok: true,
       message: 'Account created — welcome to G-Lab!',
-      state: buildState(memberId),
+      state: await buildState(memberId),
     },
     200,
     { 'set-cookie': sessionCookie(token) },
@@ -565,19 +675,22 @@ async function signUp(request: Request) {
 }
 
 async function requestReset(request: Request) {
+  if (!DEV_PASSWORD_RESET_ENABLED) {
+    return fail('Password reset is unavailable until email delivery is configured.', 503)
+  }
+
   const body = await readBody(request)
   const identifier = text(body?.identifier).trim().toLowerCase()
   if (!identifier) return fail('Enter your email or username.')
 
-  const account = db
-    .prepare(
-      'SELECT member_id FROM accounts WHERE lower(email) = ? OR lower(username) = ?',
-    )
-    .get(identifier, identifier) as { member_id: string } | null
+  const account = await dbGet<{ member_id: string }>(
+    'SELECT member_id FROM accounts WHERE lower(email) = ? OR lower(username) = ?',
+    identifier,
+    identifier,
+  )
   if (!account) return fail('No account matches that email or username.')
 
-  const code = createResetCode(account.member_id)
-  console.log(`[G-Lab] password reset code for ${identifier}: ${code}`)
+  const code = await createResetCode(account.member_id)
   return json({
     ok: true,
     message: 'Reset code created. It expires in 15 minutes.',
@@ -586,24 +699,28 @@ async function requestReset(request: Request) {
 }
 
 async function confirmReset(request: Request) {
+  if (!DEV_PASSWORD_RESET_ENABLED) {
+    return fail('Password reset is unavailable until email delivery is configured.', 503)
+  }
+
   const body = await readBody(request)
   const identifier = text(body?.identifier).trim().toLowerCase()
   const code = text(body?.code).trim()
   const password = text(body?.password)
 
-  const account = db
-    .prepare(
-      'SELECT member_id FROM accounts WHERE lower(email) = ? OR lower(username) = ?',
-    )
-    .get(identifier, identifier) as { member_id: string } | null
+  const account = await dbGet<{ member_id: string }>(
+    'SELECT member_id FROM accounts WHERE lower(email) = ? OR lower(username) = ?',
+    identifier,
+    identifier,
+  )
   if (!account) return fail('No account matches that email or username.')
-  if (!verifyResetCode(account.member_id, code)) {
+  if (!(await verifyResetCode(account.member_id, code))) {
     return fail('That reset code is invalid or has expired.')
   }
   if (password.length < 6) return fail('Password needs at least 6 characters.')
 
-  updatePassword(account.member_id, password)
-  clearResetCode(account.member_id)
+  await updatePassword(account.member_id, password)
+  await clearResetCode(account.member_id)
   return json({ ok: true, message: 'Password updated — you can sign in now.' })
 }
 
@@ -613,43 +730,43 @@ async function createRoom(request: Request, memberId: string) {
   const description = text(body?.description).trim()
   if (!title) return fail('Give your project a title.')
 
-  const count = db
-    .prepare('SELECT COUNT(*) AS count FROM room_members WHERE member_id = ?')
-    .get(memberId) as { count: number }
-  if (count.count >= 12) return fail('You have reached the room limit (12).')
+  const count = await dbGet<{ count: number | string }>(
+    'SELECT COUNT(*) AS count FROM room_members WHERE member_id = ?',
+    memberId,
+  )
+  if (Number(count?.count ?? 0) >= 12) return fail('You have reached the room limit (12).')
 
   const roomId = newId('room')
-  const code = generateRoomCode()
-  const tones = db.prepare('SELECT COUNT(*) AS count FROM rooms').get() as { count: number }
+  const code = await generateRoomCode()
+  const tones = await dbGet<{ count: number | string }>('SELECT COUNT(*) AS count FROM rooms')
 
-  db.transaction(() => {
-    db.prepare(
+  await dbTransaction(async () => {
+    await dbRun(
       `INSERT INTO rooms (id, title, description, code, tone, deadline, owner_id, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
       roomId,
       title,
       description || 'No description yet.',
       code,
-      TONES[tones.count % TONES.length],
+      TONES[Number(tones?.count ?? 0) % TONES.length],
       addDays(14),
       memberId,
       new Date().toISOString(),
     )
-    db.prepare('INSERT INTO room_members (room_id, member_id) VALUES (?, ?)').run(
+    await dbRun('INSERT INTO room_members (room_id, member_id) VALUES (?, ?)',
       roomId,
       memberId,
     )
-    addLog(
+    await addLog(
       memberId,
       roomId,
       `Created ${title}`,
       `Opened a new project room with code ${code}.`,
       'comment',
     )
-  })()
+  })
 
-  bumpVersion()
+  await bumpVersion()
   return okState(memberId, 'Project room created!', { roomId })
 }
 
@@ -658,42 +775,40 @@ async function joinRoom(request: Request, memberId: string) {
   const code = text(body?.code).trim().toUpperCase()
   if (!code) return fail('Enter a room code.')
 
-  const room = db.prepare('SELECT * FROM rooms WHERE upper(code) = ?').get(code) as
-    | RoomRow
-    | null
+  const room = await dbGet<RoomRow>('SELECT * FROM rooms WHERE upper(code) = ?', code)
   if (!room) return fail('No room matches that code.')
 
-  if (!isRoomMember(room.id, memberId)) {
-    db.transaction(() => {
-      db.prepare('INSERT INTO room_members (room_id, member_id) VALUES (?, ?)').run(
+  if (!(await isRoomMember(room.id, memberId))) {
+    await dbTransaction(async () => {
+      await dbRun('INSERT INTO room_members (room_id, member_id) VALUES (?, ?)',
         room.id,
         memberId,
       )
-      addLog(
+      await addLog(
         memberId,
         room.id,
         `Joined ${room.title}`,
         `Entered the workspace with code ${room.code}.`,
         'comment',
       )
-    })()
-    bumpVersion()
+    })
+    await bumpVersion()
   }
 
   return okState(memberId, `Joined ${room.title}`, { roomId: room.id })
 }
 
 async function removeRoom(memberId: string, roomId: string) {
-  const room = memberRoom(roomId, memberId)
+  const room = await memberRoom(roomId, memberId)
   if (!room) return fail('Room not found.', 404)
 
   if (room.owner_id === memberId) {
-    const fileIds = (
-      db.prepare('SELECT id FROM files WHERE room_id = ?').all(roomId) as { id: string }[]
-    ).map((row) => row.id)
-    db.prepare('DELETE FROM rooms WHERE id = ?').run(roomId)
+    const fileIds = (await dbAll<{ id: string }>('SELECT id FROM files WHERE room_id = ?', roomId)).map(
+      (row) => row.id,
+    )
     await deleteStoredFiles(fileIds)
-    bumpVersion()
+    await dbRun('DELETE FROM rooms WHERE id = ?', roomId)
+    await bumpVersion()
     return okState(memberId, `${room.title} deleted`)
   }
 
@@ -701,16 +816,16 @@ async function removeRoom(memberId: string, roomId: string) {
     return fail('The project leader must delete the room instead of leaving it.', 403)
   }
 
-  db.prepare('DELETE FROM room_members WHERE room_id = ? AND member_id = ?').run(
+  await dbRun('DELETE FROM room_members WHERE room_id = ? AND member_id = ?',
     roomId,
     memberId,
   )
-  bumpVersion()
+  await bumpVersion()
   return okState(memberId, `Left ${room.title}`)
 }
 
 async function createTask(request: Request, memberId: string, roomId: string) {
-  const room = memberRoom(roomId, memberId)
+  const room = await memberRoom(roomId, memberId)
   if (!room) return fail('Room not found.', 404)
   if (
     !permissions.addTask({
@@ -738,11 +853,10 @@ async function createTask(request: Request, memberId: string, roomId: string) {
   const dueInput = text(body?.due)
   const due = isIsoDate(dueInput) ? dueInput : addDays(5)
 
-  const roomMembers = (
-    db.prepare('SELECT member_id FROM room_members WHERE room_id = ?').all(roomId) as {
-      member_id: string
-    }[]
-  ).map((row) => row.member_id)
+  const roomMembers = (await dbAll<{ member_id: string }>(
+    'SELECT member_id FROM room_members WHERE room_id = ?',
+    roomId,
+  )).map((row) => row.member_id)
   const requested = Array.isArray(body?.assignees)
     ? (body.assignees as unknown[]).filter(
         (value): value is string => typeof value === 'string' && roomMembers.includes(value),
@@ -752,18 +866,17 @@ async function createTask(request: Request, memberId: string, roomId: string) {
 
   const attachmentId = text(body?.attachmentFileId)
   if (attachmentId) {
-    const file = fileById(attachmentId)
+    const file = await fileById(attachmentId)
     if (!file || file.owner_id !== memberId || file.room_id) {
       return fail('That attachment could not be used.')
     }
   }
 
   const taskId = newId('task')
-  db.transaction(() => {
-    db.prepare(
+  await dbTransaction(async () => {
+    await dbRun(
       `INSERT INTO tasks (id, room_id, title, description, category, priority, assignees, due, points, status, completed_at, created_at, revision, attachment_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'todo', NULL, ?, NULL, ?)`,
-    ).run(
       taskId,
       roomId,
       title,
@@ -777,25 +890,25 @@ async function createTask(request: Request, memberId: string, roomId: string) {
       attachmentId || null,
     )
     if (attachmentId) {
-      db.prepare('UPDATE files SET room_id = ? WHERE id = ?').run(roomId, attachmentId)
+      await dbRun('UPDATE files SET room_id = ? WHERE id = ?', roomId, attachmentId)
     }
-    addLog(
+    await addLog(
       memberId,
       roomId,
       `Created ${title}`,
       `Added a new work item to the ${room.title} To-do column.`,
       'comment',
     )
-  })()
+  })
 
-  bumpVersion()
+  await bumpVersion()
   return okState(memberId, '1 task added to To-do')
 }
 
 async function updateTask(request: Request, memberId: string, taskId: string) {
-  const task = taskById(taskId)
+  const task = await taskById(taskId)
   if (!task) return fail('Task not found.', 404)
-  const room = memberRoom(task.room_id, memberId)
+  const room = await memberRoom(task.room_id, memberId)
   if (!room) return fail('Task not found.', 404)
 
   const isOwner = room.owner_id === memberId
@@ -847,11 +960,10 @@ async function updateTask(request: Request, memberId: string, taskId: string) {
     values.push(due)
   }
   if (body?.assignees !== undefined) {
-    const roomMembers = (
-      db
-        .prepare('SELECT member_id FROM room_members WHERE room_id = ?')
-        .all(task.room_id) as { member_id: string }[]
-    ).map((row) => row.member_id)
+    const roomMembers = (await dbAll<{ member_id: string }>(
+      'SELECT member_id FROM room_members WHERE room_id = ?',
+      task.room_id,
+    )).map((row) => row.member_id)
     const requested = Array.isArray(body.assignees)
       ? (body.assignees as unknown[]).filter(
           (value): value is string => typeof value === 'string' && roomMembers.includes(value),
@@ -864,36 +976,37 @@ async function updateTask(request: Request, memberId: string, taskId: string) {
 
   if (!updates.length) return fail('Nothing to update.')
 
-  db.prepare(`UPDATE tasks SET ${updates.join(', ')} WHERE id = ?`).run(...values, taskId)
-  bumpVersion()
+  await dbRun(`UPDATE tasks SET ${updates.join(', ')} WHERE id = ?`, ...values, taskId)
+  await bumpVersion()
   return okState(memberId, 'Task updated')
 }
 
 async function deleteTask(memberId: string, taskId: string) {
-  const task = taskById(taskId)
+  const task = await taskById(taskId)
   if (!task) return fail('Task not found.', 404)
-  const room = memberRoom(task.room_id, memberId)
+  const room = await memberRoom(task.room_id, memberId)
   if (!room) return fail('Task not found.', 404)
 
-  const assignees = taskAssignees(taskId)
+  const assignees = await taskAssignees(taskId)
+  const submissions = await taskSubmissions(taskId)
   const allowed = permissions.deleteTask({
     isLeader: room.owner_id === memberId,
     isAssignee: assignees.includes(memberId),
     status: task.status,
-    hasSubmission: taskSubmissions(taskId).length > 0,
+    hasSubmission: submissions.length > 0,
   })
   if (!allowed) return fail('You can only delete tasks assigned to you.', 403)
 
   const deletedAt = new Date().toISOString()
-  db.prepare('UPDATE tasks SET deleted_at = ? WHERE id = ?').run(deletedAt, taskId)
-  addLog(
+  await dbRun('UPDATE tasks SET deleted_at = ? WHERE id = ?', deletedAt, taskId)
+  await addLog(
     memberId,
     task.room_id,
     `Deleted ${task.title}`,
     `Removed the task from the ${room.title} board. Undo is available for 10 minutes.`,
     'progress',
   )
-  bumpVersion()
+  await bumpVersion()
 
   return okState(memberId, `${task.title} deleted`, {
     undo: {
@@ -905,11 +1018,14 @@ async function deleteTask(memberId: string, taskId: string) {
 }
 
 async function restoreTask(memberId: string, taskId: string) {
-  const row = db
-    .prepare('SELECT id, room_id, title, deleted_at FROM tasks WHERE id = ?')
-    .get(taskId) as { id: string; room_id: string; title: string; deleted_at: string | null } | null
+  const row = await dbGet<{
+    id: string
+    room_id: string
+    title: string
+    deleted_at: string | null
+  }>('SELECT id, room_id, title, deleted_at FROM tasks WHERE id = ?', taskId)
   if (!row) return fail('Task not found.', 404)
-  const room = memberRoom(row.room_id, memberId)
+  const room = await memberRoom(row.room_id, memberId)
   if (!room) return fail('Task not found.', 404)
   if (!row.deleted_at) return fail('This task is already on the board.')
 
@@ -919,9 +1035,9 @@ async function restoreTask(memberId: string, taskId: string) {
     return fail('The undo window for this task has passed.', 410)
   }
 
-  db.prepare('UPDATE tasks SET deleted_at = NULL WHERE id = ?').run(taskId)
-  addLog(memberId, row.room_id, `Restored ${row.title}`, 'Put the task back on the board.', 'progress')
-  bumpVersion()
+  await dbRun('UPDATE tasks SET deleted_at = NULL WHERE id = ?', taskId)
+  await addLog(memberId, row.room_id, `Restored ${row.title}`, 'Put the task back on the board.', 'progress')
+  await bumpVersion()
   return okState(memberId, `${row.title} restored`)
 }
 
@@ -935,8 +1051,8 @@ async function changeTaskStatus(
   room: RoomRow,
   nextStatus: Status,
 ) {
-  const assignees = taskAssignees(task.id)
-  const hasSubmission = taskSubmissions(task.id).length > 0
+  const assignees = await taskAssignees(task.id)
+  const hasSubmission = (await taskSubmissions(task.id)).length > 0
   const context = {
     isLeader: room.owner_id === memberId,
     isAssignee: assignees.includes(memberId),
@@ -953,69 +1069,69 @@ async function changeTaskStatus(
     return fail('You do not have permission to move this task there.', 403)
   }
 
-  db.prepare('UPDATE tasks SET status = ?, completed_at = ? WHERE id = ?').run(
+  await dbRun('UPDATE tasks SET status = ?, completed_at = ? WHERE id = ?',
     nextStatus,
     nextStatus === 'done' ? new Date().toISOString() : null,
     task.id,
   )
 
   if (task.status === 'done') {
-    addLog(
+    await addLog(
       memberId,
       task.room_id,
       `Reopened ${task.title}`,
       `Moved the approved task back to ${STATUS_LABEL[nextStatus]} in ${room.title}.`,
       'progress',
     )
-    bumpVersion()
+    await bumpVersion()
     return okState(memberId, `Moved ${task.title} back to ${STATUS_LABEL[nextStatus]}`)
   }
 
   if (nextStatus === 'approval') {
-    addLog(
+    await addLog(
       memberId,
       task.room_id,
       `Submitted ${task.title} for approval`,
       'The task is now waiting for the Project Leader to review it.',
       'progress',
     )
-    notifyLeader(room, memberId, {
+    await notifyLeader(room, memberId, {
       kind: 'submitted',
       title: `${task.title} needs your approval`,
-      body: `${memberName(memberId)} submitted this task in ${room.title}.`,
+      body: `${await memberName(memberId)} submitted this task in ${room.title}.`,
       taskId: task.id,
     })
-    bumpVersion()
+    await bumpVersion()
     return okState(memberId, `${task.title} submitted for approval`)
   }
 
   if (nextStatus === 'done') {
-    addLog(
+    await addLog(
       memberId,
       task.room_id,
       `Approved ${task.title}`,
       `Approved the submitted work in ${room.title}.`,
       'done',
     )
-    notifyAssignees(task.id, memberId, {
+    await notifyAssignees(task.id, memberId, {
       kind: 'approved',
       roomId: room.id,
       title: `${task.title} was approved`,
-      body: `${memberName(memberId)} approved your work in ${room.title}.`,
+      body: `${await memberName(memberId)} approved your work in ${room.title}.`,
     })
-    bumpVersion()
+    await bumpVersion()
     return okState(memberId, `Approved ${task.title}`)
   }
 
   const reopened = task.status === 'approval'
-  addLog(
+  await addLog(
     memberId,
     task.room_id,
     `Moved ${task.title} to ${STATUS_LABEL[nextStatus]}`,
     `${reopened ? 'Sent the task back' : 'Updated the task status'} in ${room.title}.`,
     'progress',
   )
-  bumpVersion()
+  await bumpVersion()
   return okState(
     memberId,
     reopened
@@ -1025,9 +1141,9 @@ async function changeTaskStatus(
 }
 
 async function setTaskStatus(request: Request, memberId: string, taskId: string) {
-  const task = taskById(taskId)
+  const task = await taskById(taskId)
   if (!task) return fail('Task not found.', 404)
-  const room = memberRoom(task.room_id, memberId)
+  const room = await memberRoom(task.room_id, memberId)
   if (!room) return fail('Task not found.', 404)
 
   const body = await readBody(request)
@@ -1038,9 +1154,9 @@ async function setTaskStatus(request: Request, memberId: string, taskId: string)
 }
 
 async function moveTask(request: Request, memberId: string, taskId: string) {
-  const task = taskById(taskId)
+  const task = await taskById(taskId)
   if (!task) return fail('Task not found.', 404)
-  const room = memberRoom(task.room_id, memberId)
+  const room = await memberRoom(task.room_id, memberId)
   if (!room) return fail('Task not found.', 404)
 
   const body = await readBody(request)
@@ -1058,9 +1174,9 @@ async function moveTask(request: Request, memberId: string, taskId: string) {
 }
 
 async function submitTask(memberId: string, taskId: string) {
-  const task = taskById(taskId)
+  const task = await taskById(taskId)
   if (!task) return fail('Task not found.', 404)
-  const room = memberRoom(task.room_id, memberId)
+  const room = await memberRoom(task.room_id, memberId)
   if (!room) return fail('Task not found.', 404)
 
   if (task.status === 'approval') return okState(memberId, `${task.title} submitted for approval`)
@@ -1068,46 +1184,46 @@ async function submitTask(memberId: string, taskId: string) {
 
   const allowed = permissions.submitForApproval({
     isLeader: room.owner_id === memberId,
-    isAssignee: taskAssignees(taskId).includes(memberId),
+    isAssignee: (await taskAssignees(taskId)).includes(memberId),
     status: task.status,
-    hasSubmission: taskSubmissions(taskId).length > 0,
+    hasSubmission: (await taskSubmissions(taskId)).length > 0,
   })
   if (!allowed) {
-    if (!taskSubmissions(taskId).length) {
+    if (!(await taskSubmissions(taskId)).length) {
       return fail('Attach your completed work before submitting for approval.')
     }
     return fail('Only the project leader or an assignee can submit this task.', 403)
   }
 
-  db.prepare("UPDATE tasks SET status = 'approval', completed_at = NULL WHERE id = ?").run(taskId)
-  addLog(
+  await dbRun("UPDATE tasks SET status = 'approval', completed_at = NULL WHERE id = ?", taskId)
+  await addLog(
     memberId,
     task.room_id,
     `Submitted ${task.title} for approval`,
     'The task is now waiting for the Project Leader to review it.',
     'progress',
   )
-  notifyLeader(room, memberId, {
+  await notifyLeader(room, memberId, {
     kind: 'submitted',
     title: `${task.title} needs your approval`,
-    body: `${memberName(memberId)} submitted this task in ${room.title}.`,
+    body: `${await memberName(memberId)} submitted this task in ${room.title}.`,
     taskId,
   })
-  bumpVersion()
+  await bumpVersion()
   return okState(memberId, `${task.title} submitted for approval`)
 }
 
 async function requestRevision(request: Request, memberId: string, taskId: string) {
-  const task = taskById(taskId)
+  const task = await taskById(taskId)
   if (!task) return fail('Task not found.', 404)
-  const room = memberRoom(task.room_id, memberId)
+  const room = await memberRoom(task.room_id, memberId)
   if (!room) return fail('Task not found.', 404)
 
   const allowed = permissions.requestRevision({
     isLeader: room.owner_id === memberId,
-    isAssignee: taskAssignees(taskId).includes(memberId),
+    isAssignee: (await taskAssignees(taskId)).includes(memberId),
     status: task.status,
-    hasSubmission: taskSubmissions(taskId).length > 0,
+    hasSubmission: (await taskSubmissions(taskId)).length > 0,
   })
   if (!allowed) {
     if (room.owner_id !== memberId) return fail('Only the project leader can request a revision.')
@@ -1121,40 +1237,42 @@ async function requestRevision(request: Request, memberId: string, taskId: strin
 
   const at = new Date().toISOString()
   const revision = JSON.stringify({ note, by: memberId, at })
-  db.transaction(() => {
-    db.prepare(
+  await dbTransaction(async () => {
+    await dbRun(
       "UPDATE tasks SET status = 'progress', completed_at = NULL, revision = ? WHERE id = ?",
-    ).run(revision, taskId)
-    db.prepare('INSERT INTO revisions (id, task_id, note, by, at) VALUES (?, ?, ?, ?, ?)').run(
+      revision,
+      taskId,
+    )
+    await dbRun('INSERT INTO revisions (id, task_id, note, by, at) VALUES (?, ?, ?, ?, ?)',
       newId('rev'),
       taskId,
       note,
       memberId,
       at,
     )
-  })()
-  addLog(memberId, task.room_id, `Requested revision on ${task.title}`, note, 'progress')
-  notifyAssignees(taskId, memberId, {
+  })
+  await addLog(memberId, task.room_id, `Requested revision on ${task.title}`, note, 'progress')
+  await notifyAssignees(taskId, memberId, {
     kind: 'revision',
     roomId: room.id,
     title: `Revision requested on ${task.title}`,
-    body: `${memberName(memberId)}: ${note}`,
+    body: `${await memberName(memberId)}: ${note}`,
   })
-  bumpVersion()
+  await bumpVersion()
   return okState(memberId, `Revision requested for ${task.title}`)
 }
 
 async function submitWork(request: Request, memberId: string, taskId: string) {
-  const task = taskById(taskId)
+  const task = await taskById(taskId)
   if (!task) return fail('Task not found.', 404)
-  const room = memberRoom(task.room_id, memberId)
+  const room = await memberRoom(task.room_id, memberId)
   if (!room) return fail('Task not found.', 404)
 
   const permitted = permissions.attachWork({
     isLeader: room.owner_id === memberId,
-    isAssignee: taskAssignees(taskId).includes(memberId),
+    isAssignee: (await taskAssignees(taskId)).includes(memberId),
     status: task.status,
-    hasSubmission: taskSubmissions(taskId).length > 0,
+    hasSubmission: (await taskSubmissions(taskId)).length > 0,
   })
   if (!permitted) {
     if (task.status === 'approval' || task.status === 'done') {
@@ -1163,41 +1281,54 @@ async function submitWork(request: Request, memberId: string, taskId: string) {
     return fail('Only the assignee can attach work to this task.', 403)
   }
 
-  const form = await request.formData().catch(() => null)
-  const file = form?.get('file')
-  if (!(file instanceof File)) return fail('Pick a file to attach.')
-
-  const saved = await saveUpload(file, memberId, task.room_id)
+  let saved: UploadResult
+  if (process.env.VERCEL) {
+    const body = await readBody(request)
+    const pathname = text(body?.pathname)
+    const name = text(body?.name)
+    if (!pathname || !name) return fail('Pick a file to attach.')
+    saved = await saveBlobUpload(pathname, name, memberId, task.room_id)
+  } else {
+    const form = await request.formData().catch(() => null)
+    const file = form?.get('file')
+    if (!(file instanceof File)) return fail('Pick a file to attach.')
+    saved = await saveUpload(file, memberId, task.room_id)
+  }
   if (!saved.ok) return fail(saved.error, 413)
 
-  db.transaction(() => {
-    db.prepare(
+  await dbTransaction(async () => {
+    await dbRun(
       'INSERT INTO submissions (id, task_id, member_id, file_id, at) VALUES (?, ?, ?, ?, ?)',
-    ).run(newId('sub'), taskId, memberId, saved.file.id, new Date().toISOString())
-    addLog(
+      newId('sub'),
+      taskId,
+      memberId,
+      saved.file.id,
+      new Date().toISOString(),
+    )
+    await addLog(
       memberId,
       task.room_id,
       `Attached work to ${task.title}`,
       `Uploaded ${saved.file.name} as task evidence.`,
       'comment',
     )
-  })()
+  })
 
-  bumpVersion()
+  await bumpVersion()
   return okState(memberId, `${saved.file.name} attached`)
 }
 
 async function removeSubmission(memberId: string, taskId: string, submissionId: string) {
-  const task = taskById(taskId)
+  const task = await taskById(taskId)
   if (!task) return fail('Task not found.', 404)
-  const room = memberRoom(task.room_id, memberId)
+  const room = await memberRoom(task.room_id, memberId)
   if (!room) return fail('Task not found.', 404)
 
-  const row = db
-    .prepare('SELECT id, file_id, member_id FROM submissions WHERE id = ? AND task_id = ?')
-    .get(submissionId, taskId) as
-    | { id: string; file_id: string; member_id: string }
-    | null
+  const row = await dbGet<{ id: string; file_id: string; member_id: string }>(
+    'SELECT id, file_id, member_id FROM submissions WHERE id = ? AND task_id = ?',
+    submissionId,
+    taskId,
+  )
   if (!row) return fail('That file is no longer attached.', 404)
 
   const allowed = canDeleteSubmission(
@@ -1212,23 +1343,32 @@ async function removeSubmission(memberId: string, taskId: string, submissionId: 
     return fail('You can only remove files you uploaded.', 403)
   }
 
-  const file = fileById(row.file_id)
-  db.transaction(() => {
-    db.prepare('DELETE FROM submissions WHERE id = ?').run(submissionId)
-    addLog(
+  const file = await fileById(row.file_id)
+  await dbTransaction(async () => {
+    await dbRun('DELETE FROM submissions WHERE id = ?', submissionId)
+    await addLog(
       memberId,
       task.room_id,
       `Removed a file from ${task.title}`,
       `${file?.name ?? 'A file'} was removed before approval.`,
       'comment',
     )
-  })()
+  })
   await deleteStoredFiles([row.file_id])
-  bumpVersion()
+  await bumpVersion()
   return okState(memberId, `${file?.name ?? 'File'} removed`)
 }
 
 async function uploadFile(request: Request, memberId: string) {
+  if (process.env.VERCEL) {
+    const body = await readBody(request)
+    const pathname = text(body?.pathname)
+    const name = text(body?.name)
+    if (!pathname || !name) return fail('Pick a file to upload.')
+    const saved = await saveBlobUpload(pathname, name, memberId, null)
+    if (!saved.ok) return fail(saved.error, 413)
+    return json({ ok: true, file: saved.file })
+  }
   const form = await request.formData().catch(() => null)
   const file = form?.get('file')
   if (!(file instanceof File)) return fail('Pick a file to upload.')
@@ -1240,39 +1380,45 @@ async function uploadFile(request: Request, memberId: string) {
 }
 
 async function serveFile(memberId: string | null, fileId: string) {
-  const file = fileById(fileId)
+  const file = await fileById(fileId)
   if (!file) return fail('File not found.', 404)
 
   const allowed = file.room_id
-    ? Boolean(memberId && isRoomMember(file.room_id, memberId))
+    ? Boolean(memberId && (await isRoomMember(file.room_id, memberId)))
     : file.owner_id === memberId
   if (!allowed) return fail('You do not have access to this file.', 403)
-
-  const path = join(UPLOAD_DIR, file.id)
-  const stored = Bun.file(path)
-  if (!(await stored.exists())) return fail('File is missing from storage.', 404)
 
   const inline = /^image\/|^application\/pdf$/.test(file.type)
   const disposition = `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(
     file.name,
   )}`
 
+  const headers = {
+    'content-type': file.type,
+    'content-disposition': disposition,
+    'cache-control': 'private, max-age=60',
+    'x-content-type-options': 'nosniff',
+  }
+  if (file.blob_path) {
+    const { get } = await import('@vercel/blob')
+    const blob = await get(file.blob_path, { access: 'private' })
+    if (!blob) return fail('File is missing from storage.', 404)
+    return new Response(blob.stream, { headers })
+  }
+
+  const stored = Bun.file(join(UPLOAD_DIR, file.id))
+  if (!(await stored.exists())) return fail('File is missing from storage.', 404)
   return new Response(stored, {
-    headers: {
-      'content-type': file.type,
-      'content-disposition': disposition,
-      'cache-control': 'private, max-age=60',
-      'x-content-type-options': 'nosniff',
-    },
+    headers,
   })
 }
 
 async function addComment(request: Request, memberId: string, taskId: string) {
-  const task = taskById(taskId)
+  const task = await taskById(taskId)
   if (!task) return fail('Task not found.', 404)
-  const room = memberRoom(task.room_id, memberId)
+  const room = await memberRoom(task.room_id, memberId)
   if (!room) return fail('Task not found.', 404)
-  if (!canComment(isRoomMember(task.room_id, memberId))) {
+  if (!(await isRoomMember(task.room_id, memberId)) || !canComment(true)) {
     return fail('Only room members can comment on this task.', 403)
   }
 
@@ -1282,46 +1428,52 @@ async function addComment(request: Request, memberId: string, taskId: string) {
   if (message.length > 600) return fail('Keep the comment under 600 characters.')
 
   const at = new Date().toISOString()
-  db.transaction(() => {
-    db.prepare(
+  await dbTransaction(async () => {
+    await dbRun(
       'INSERT INTO comments (id, task_id, member_id, body, at) VALUES (?, ?, ?, ?, ?)',
-    ).run(newId('comment'), taskId, memberId, message, at)
-    addLog(memberId, task.room_id, `Commented on ${task.title}`, message, 'comment')
-  })()
+      newId('comment'),
+      taskId,
+      memberId,
+      message,
+      at,
+    )
+    await addLog(memberId, task.room_id, `Commented on ${task.title}`, message, 'comment')
+  })
 
-  const recipients = new Set([room.owner_id, ...taskAssignees(taskId)])
+  const recipients = new Set([room.owner_id, ...(await taskAssignees(taskId))])
   recipients.delete(memberId)
   for (const recipient of recipients) {
-    notifyMember(recipient, {
+    await notifyMember(recipient, {
       kind: 'comment',
       title: `New comment on ${task.title}`,
-      body: `${memberName(memberId)}: ${message}`,
+      body: `${await memberName(memberId)}: ${message}`,
       roomId: room.id,
       taskId,
     })
   }
 
-  bumpVersion()
+  await bumpVersion()
   return okState(memberId, 'Comment posted')
 }
 
 async function removeComment(memberId: string, commentId: string) {
-  const row = db
-    .prepare('SELECT id, task_id, member_id FROM comments WHERE id = ?')
-    .get(commentId) as { id: string; task_id: string; member_id: string } | null
+  const row = await dbGet<{ id: string; task_id: string; member_id: string }>(
+    'SELECT id, task_id, member_id FROM comments WHERE id = ?',
+    commentId,
+  )
   if (!row) return fail('Comment not found.', 404)
-  const task = taskById(row.task_id)
+  const task = await taskById(row.task_id)
   if (!task) return fail('Task not found.', 404)
-  const room = memberRoom(task.room_id, memberId)
+  const room = await memberRoom(task.room_id, memberId)
   if (!room) return fail('Task not found.', 404)
 
   if (!canDeleteComment(room.owner_id === memberId, row.member_id === memberId)) {
     return fail('You can only delete your own comments.', 403)
   }
 
-  db.prepare('DELETE FROM comments WHERE id = ?').run(commentId)
-  addLog(memberId, task.room_id, `Removed a comment on ${task.title}`, 'A comment was deleted.', 'comment')
-  bumpVersion()
+  await dbRun('DELETE FROM comments WHERE id = ?', commentId)
+  await addLog(memberId, task.room_id, `Removed a comment on ${task.title}`, 'A comment was deleted.', 'comment')
+  await bumpVersion()
   return okState(memberId, 'Comment deleted')
 }
 
@@ -1333,23 +1485,30 @@ async function markNotificationsRead(request: Request, memberId: string) {
   const now = new Date().toISOString()
 
   if (ids.length) {
-    const statement = db.prepare(
-      'UPDATE notifications SET read_at = ? WHERE id = ? AND member_id = ? AND read_at IS NULL',
-    )
-    for (const id of ids) statement.run(now, id, memberId)
+    await dbTransaction(async () => {
+      for (const id of ids) {
+        await dbRun(
+          'UPDATE notifications SET read_at = ? WHERE id = ? AND member_id = ? AND read_at IS NULL',
+          now,
+          id,
+          memberId,
+        )
+      }
+    })
   } else {
-    db.prepare('UPDATE notifications SET read_at = ? WHERE member_id = ? AND read_at IS NULL').run(
+    await dbRun(
+      'UPDATE notifications SET read_at = ? WHERE member_id = ? AND read_at IS NULL',
       now,
       memberId,
     )
   }
 
-  bumpVersion()
+  await bumpVersion()
   return okState(memberId, ids.length ? 'Notification marked as read' : 'Notifications cleared')
 }
 
 async function importRoomData(request: Request, memberId: string, roomId: string) {
-  const room = memberRoom(roomId, memberId)
+  const room = await memberRoom(roomId, memberId)
   if (!room) return fail('Room not found.', 404)
   if (room.owner_id !== memberId) return fail('Only the project leader can import tasks.', 403)
 
@@ -1359,12 +1518,11 @@ async function importRoomData(request: Request, memberId: string, roomId: string
   if (rows.length === 0) return fail('The backup file has no tasks to import.')
   if (rows.length > 200) return fail('Import at most 200 tasks at a time.')
 
-  const people = db
-    .prepare(
-      `SELECT m.id, m.name FROM room_members rm
-       JOIN members m ON m.id = rm.member_id WHERE rm.room_id = ?`,
-    )
-    .all(roomId) as { id: string; name: string }[]
+  const people = await dbAll<{ id: string; name: string }>(
+    `SELECT m.id, m.name FROM room_members rm
+     JOIN members m ON m.id = rm.member_id WHERE rm.room_id = ?`,
+    roomId,
+  )
   const byName = new Map(people.map((person) => [person.name.trim().toLowerCase(), person.id]))
   const memberFor = (value: unknown): string | null => {
     if (typeof value !== 'string') return null
@@ -1479,13 +1637,12 @@ async function importRoomData(request: Request, memberId: string, roomId: string
     })
   }
 
-  db.transaction(() => {
+  await dbTransaction(async () => {
     for (const task of prepared) {
-      db.prepare(
+      await dbRun(
         `INSERT INTO tasks (id, room_id, title, description, category, priority, assignees,
           due, points, status, completed_at, created_at, revision, attachment_id)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
-      ).run(
         task.id,
         roomId,
         task.title,
@@ -1500,12 +1657,17 @@ async function importRoomData(request: Request, memberId: string, roomId: string
         task.createdAt,
       )
       for (const comment of task.comments) {
-        db.prepare(
+        await dbRun(
           'INSERT INTO comments (id, task_id, member_id, body, at) VALUES (?, ?, ?, ?, ?)',
-        ).run(newId('comment'), task.id, comment.author, comment.body, comment.at)
+          newId('comment'),
+          task.id,
+          comment.author,
+          comment.body,
+          comment.at,
+        )
       }
       for (const revision of task.revisions) {
-        db.prepare('INSERT INTO revisions (id, task_id, note, by, at) VALUES (?, ?, ?, ?, ?)').run(
+        await dbRun('INSERT INTO revisions (id, task_id, note, by, at) VALUES (?, ?, ?, ?, ?)',
           newId('rev'),
           task.id,
           revision.note,
@@ -1514,16 +1676,16 @@ async function importRoomData(request: Request, memberId: string, roomId: string
         )
       }
     }
-    addLog(
+    await addLog(
       memberId,
       roomId,
       `Imported ${prepared.length} tasks`,
       `Restored a JSON backup into ${room.title}.`,
       'comment',
     )
-  })()
+  })
 
-  bumpVersion()
+  await bumpVersion()
   return okState(
     memberId,
     `${prepared.length} task${prepared.length === 1 ? '' : 's'} imported`,
@@ -1531,34 +1693,35 @@ async function importRoomData(request: Request, memberId: string, roomId: string
 }
 
 async function resetRoomData(memberId: string, roomId: string) {
-  const room = memberRoom(roomId, memberId)
+  const room = await memberRoom(roomId, memberId)
   if (!room) return fail('Room not found.', 404)
   if (room.owner_id !== memberId) {
     return fail('Only the project leader can reset this room.', 403)
   }
 
-  const fileIds = (
-    db.prepare('SELECT id FROM files WHERE room_id = ?').all(roomId) as { id: string }[]
-  ).map((row) => row.id)
+  const fileIds = (await dbAll<{ id: string }>(
+    'SELECT id FROM files WHERE room_id = ?',
+    roomId,
+  )).map((row) => row.id)
 
-  db.transaction(() => {
-    db.prepare('DELETE FROM tasks WHERE room_id = ?').run(roomId)
-    addLog(
+  await dbTransaction(async () => {
+    await dbRun('DELETE FROM tasks WHERE room_id = ?', roomId)
+    await addLog(
       memberId,
       roomId,
       `Reset ${room.title}`,
       'Every task, submission and comment was cleared from the room.',
       'progress',
     )
-  })()
+  })
 
   await deleteStoredFiles(fileIds)
-  bumpVersion()
+  await bumpVersion()
   return okState(memberId, `${room.title} data reset`)
 }
 
 async function splitTasksWithAi(request: Request, memberId: string, roomId: string) {
-  const room = memberRoom(roomId, memberId)
+  const room = await memberRoom(roomId, memberId)
   if (!room) return fail('Room not found.', 404)
   if (room.owner_id !== memberId) {
     return fail('Only the project leader can use AI planning.', 403)
@@ -1578,7 +1741,7 @@ async function splitTasksWithAi(request: Request, memberId: string, roomId: stri
   const requestedCount = Math.round(num(body?.count) ?? 5)
   const count = Math.min(8, Math.max(3, requestedCount))
 
-  const state = buildState(memberId)
+  const state = await buildState(memberId)
   const roomState = state.rooms.find((item) => item.id === roomId)
   if (!roomState) return fail('Room not found.', 404)
 
@@ -1619,15 +1782,12 @@ async function splitTasksWithAi(request: Request, memberId: string, roomId: stri
   }
 }
 
-const server = Bun.serve({
-  port: PORT,
-  hostname: '127.0.0.1',
-  async fetch(request) {
-    try {
+export async function handleRequest(request: Request): Promise<Response> {
+  try {
       const url = new URL(request.url)
       const path = url.pathname
       const method = request.method
-      const memberId = sessionMember(request)
+      const memberId = await sessionMember(request)
 
       if (method === 'GET' && path === '/api/health') {
         return json({ ok: true })
@@ -1636,9 +1796,9 @@ const server = Bun.serve({
       if (method === 'POST' && path === '/api/auth/signin') return signIn(request)
       if (method === 'POST' && path === '/api/auth/signup') return signUp(request)
       if (method === 'POST' && path === '/api/auth/signout') {
-        destroySession(request)
+        await destroySession(request)
         return json(
-          { ok: true, state: buildState(null) },
+          { ok: true, state: await buildState(null) },
           200,
           { 'set-cookie': clearedSessionCookie() },
         )
@@ -1647,7 +1807,7 @@ const server = Bun.serve({
       if (method === 'POST' && path === '/api/auth/reset/confirm') return confirmReset(request)
 
       if (method === 'GET' && path === '/api/state') {
-        return json({ ok: true, state: buildState(memberId) })
+        return json({ ok: true, state: await buildState(memberId) })
       }
 
       if (method === 'GET' && path === '/api/events') {
@@ -1658,6 +1818,10 @@ const server = Bun.serve({
       if (method === 'POST' && path === '/api/presence') {
         if (!memberId) return fail('Sign in first.', 401)
         return presencePing(request, memberId)
+      }
+
+      if (method === 'POST' && path === '/api/blob/upload') {
+        return prepareBlobUpload(request, memberId)
       }
 
       if (method === 'POST' && path === '/api/uploads') {
@@ -1734,11 +1898,17 @@ const server = Bun.serve({
       }
 
       return fail('Not found.', 404)
-    } catch (error) {
-      console.error('[G-Lab] API error', error)
-      return fail('Something went wrong on the server.', 500)
-    }
-  },
-})
+  } catch (error) {
+    console.error('[G-Lab] API error', error)
+    return fail('Something went wrong on the server.', 500)
+  }
+}
 
-console.log(`[G-Lab] API listening on http://127.0.0.1:${server.port}`)
+if (import.meta.main) {
+  const server = Bun.serve({
+    port: PORT,
+    hostname: '127.0.0.1',
+    fetch: handleRequest,
+  })
+  console.log(`[G-Lab] API listening on http://127.0.0.1:${server.port}`)
+}

@@ -340,7 +340,7 @@ export function StoreProvider({
     async (roomId: string, input: AddTaskInput): Promise<MoveResult> => {
       let attachmentFileId: string | undefined
       if (input.attachment) {
-        const upload = await api.upload(input.attachment)
+        const upload = await api.upload(input.attachment, stateRef.current.sessionUserId)
         if (!upload.ok || !upload.file) {
           const message = upload.error ?? 'Could not upload the attachment.'
           notify(message)
@@ -470,7 +470,7 @@ export function StoreProvider({
 
   const submitWork = useCallback(
     async (_roomId: string, taskId: string, file: File): Promise<MoveResult> => {
-      const result = await api.submitWork(taskId, file)
+      const result = await api.submitWork(taskId, file, stateRef.current.sessionUserId)
       return settle(result, 'Could not attach the file.')
     },
     [settle],
