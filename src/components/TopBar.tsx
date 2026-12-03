@@ -15,7 +15,7 @@ export function TopBar({
   unreadCount,
   onSignOut,
 }: {
-  page: 'hub' | 'workspace' | 'activity'
+  page: 'hub' | 'workspace' | 'activity' | 'tasks'
   room: Room | null
   members: Member[]
   onBack: () => void
@@ -66,7 +66,7 @@ export function TopBar({
             <button
               type="button"
               onClick={onOpenMembers}
-              aria-label={`Active members: ${roomMembers.length}`}
+              aria-label={`Members: ${roomMembers.length}`}
               className="flex items-center"
             >
               <AvatarStack members={roomMembers} max={4} size="md" />
@@ -78,7 +78,7 @@ export function TopBar({
       ) : (
         <div className="flex items-center justify-between gap-3 px-5 py-4 sm:px-8">
           <h1 className="text-base font-extrabold tracking-tight text-slate-950">
-            {page === 'hub' ? 'Group Labs' : 'My Activity'}
+            {page === 'hub' ? 'Group Labs' : page === 'tasks' ? 'My Tasks' : 'My Activity'}
           </h1>
 
           <div className="flex items-center gap-2">

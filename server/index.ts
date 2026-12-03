@@ -5,6 +5,7 @@ import type {
   Category,
   LogTone,
   Notification,
+  PersonalTaskColor,
   Priority,
   Status,
   TaskAttachment,
@@ -33,9 +34,13 @@ import {
   dbTransaction,
   initializeDatabase,
   isRoomMember,
+  listOnlineMemberIds,
   newId,
   onVersionChange,
+  prunePresence,
+  removePresence,
   roomById,
+  touchPresence,
   usesNeonDatabase,
 } from './db'
 import {
@@ -46,7 +51,14 @@ import {
   canSetTaskStatus,
   permissions,
 } from './permissions'
-import { GeminiPlanError, generateTaskPlan, geminiConfigured } from './gemini'
+import {
+  GeminiPlanError,
+  generateReassignmentPlan,
+  generateTaskPlan,
+  geminiConfigured,
+  type SplitSourceTask,
+  type TaskAssignment,
+} from './gemini'
 
 await initializeDatabase()
 if (!process.env.VERCEL && !usesNeonDatabase) {
@@ -74,6 +86,7 @@ const STATUS_LABEL: Record<Status, string> = {
 const CATEGORIES: Category[] = ['DOCS', 'CODE', 'DESIGN', 'SLIDES', 'OTHER']
 const PRIORITIES: Priority[] = ['high', 'med', 'low']
 const TONES: Tone[] = ['teal', 'emerald', 'amber', 'sky', 'rose']
+const PERSONAL_TASK_COLORS: PersonalTaskColor[] = ['teal', 'sky', 'emerald', 'amber', 'rose', 'violet']
 const AVATAR_COLORS = [
   'bg-teal-600',
   'bg-sky-500',
@@ -105,6 +118,7 @@ interface RoomRow {
   id: string
   title: string
   description: string
+  icon_id: string | null
   code: string
   tone: Tone
   deadline: string
@@ -341,7 +355,6 @@ type EventClient = {
 
 const encoder = new TextEncoder()
 const eventClients = new Set<EventClient>()
-const presence = new Map<string, number>()
 
 function broadcast(event: string, data: unknown) {
   const payload = encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
@@ -354,51 +367,69 @@ function broadcast(event: string, data: unknown) {
   }
 }
 
-function onlineMembers(): string[] {
-  const now = Date.now()
-  return [...presence.entries()]
-    .filter(([, seenAt]) => now - seenAt < PRESENCE_TTL_MS)
-    .map(([memberId]) => memberId)
+function onlineMembers(): Promise<string[]> {
+  return listOnlineMemberIds(PRESENCE_TTL_MS)
+}
+
+async function setPresenceClient(memberId: string, clientId: string): Promise<string[]> {
+  const online = await touchPresence(memberId, clientId, PRESENCE_TTL_MS)
+  broadcast('presence', { online })
+  return online
+}
+
+async function clearPresenceClient(memberId: string, clientId: string): Promise<boolean> {
+  const removed = await removePresence(memberId, clientId)
+  if (removed) broadcast('presence', { online: await onlineMembers() })
+  return removed
 }
 
 onVersionChange((version) => broadcast('state', { version }))
 
 setInterval(() => {
-  const before = presence.size
-  const now = Date.now()
-  for (const [memberId, seenAt] of presence) {
-    if (now - seenAt >= PRESENCE_TTL_MS) presence.delete(memberId)
-  }
-  if (presence.size !== before) broadcast('presence', { online: onlineMembers() })
+  void prunePresence(PRESENCE_TTL_MS).then(async (pruned) => {
+    if (pruned) broadcast('presence', { online: await onlineMembers() })
+  }).catch(() => {
+    /* the next heartbeat retries */
+  })
 }, 10_000)
 
-function eventStream(request: Request): Response {
+async function eventStream(
+  request: Request,
+  memberId: string,
+  clientId: string,
+): Promise<Response> {
   let client: EventClient | null = null
   let heartbeat: ReturnType<typeof setInterval> | null = null
+  let cleaned = false
+
+  const cleanup = () => {
+    if (heartbeat) clearInterval(heartbeat)
+    if (client) eventClients.delete(client)
+    if (cleaned) return
+    cleaned = true
+    if (clientId) void clearPresenceClient(memberId, clientId).catch(() => {})
+  }
+
+  const initialOnline = await onlineMembers()
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      client = { controller, memberId: 'anonymous' }
+      client = { controller, memberId }
       eventClients.add(client)
       controller.enqueue(
-        encoder.encode(`event: hello\ndata: ${JSON.stringify({ online: onlineMembers() })}\n\n`),
+        encoder.encode(`event: hello\ndata: ${JSON.stringify({ online: initialOnline })}\n\n`),
       )
       heartbeat = setInterval(() => {
         try {
           controller.enqueue(encoder.encode(': ping\n\n'))
         } catch {
-          if (heartbeat) clearInterval(heartbeat)
-          if (client) eventClients.delete(client)
+          cleanup()
         }
       }, 20_000)
-      request.signal.addEventListener('abort', () => {
-        if (heartbeat) clearInterval(heartbeat)
-        if (client) eventClients.delete(client)
-      })
+      request.signal.addEventListener('abort', cleanup)
     },
     cancel() {
-      if (heartbeat) clearInterval(heartbeat)
-      if (client) eventClients.delete(client)
+      cleanup()
     },
   })
 
@@ -414,9 +445,17 @@ function eventStream(request: Request): Response {
 
 async function presencePing(request: Request, memberId: string) {
   const body = await readBody(request)
-  presence.set(memberId, Date.now())
-  broadcast('presence', { online: onlineMembers() })
-  return json({ ok: true, online: onlineMembers(), roomId: text(body?.roomId) || null })
+  const clientId = text(body?.clientId).trim() || `legacy-${memberId}`
+  const online = await setPresenceClient(memberId, clientId)
+  return json({ ok: true, online, roomId: text(body?.roomId) || null })
+}
+
+async function presenceLeave(request: Request, memberId: string) {
+  const body = await readBody(request)
+  const clientId = text(body?.clientId).trim()
+  if (clientId) await clearPresenceClient(memberId, clientId)
+  const online = await onlineMembers()
+  return json({ ok: true, online })
 }
 
 /**
@@ -674,6 +713,181 @@ async function signUp(request: Request) {
   )
 }
 
+async function updateProfile(request: Request, memberId: string) {
+  const current = await dbGet<{ name: string; bio: string; avatar_id: string | null }>(
+    'SELECT name, bio, avatar_id FROM members WHERE id = ?',
+    memberId,
+  )
+  if (!current) return fail('Member not found.', 404)
+
+  const body = await readBody(request)
+  const displayName =
+    body?.displayName === undefined ? current.name : text(body.displayName).trim()
+  const bio = body?.bio === undefined ? current.bio : text(body.bio).trim()
+  if (displayName.length < 2) return fail('Display name needs at least 2 characters.')
+  if (displayName.length > 40) return fail('Keep the display name under 40 characters.')
+  if (bio.length > 160) return fail('Keep your bio under 160 characters.')
+
+  const avatarId = typeof body?.avatarId === 'string' ? body.avatarId : ''
+  if (avatarId) {
+    const file = await fileById(avatarId)
+    if (!file || file.owner_id !== memberId || file.room_id) {
+      return fail('That profile photo could not be used.')
+    }
+    if (!file.type.startsWith('image/')) return fail('Profile photos must be images.')
+    await dbRun(
+      'UPDATE members SET name = ?, initials = ?, bio = ?, avatar_id = ? WHERE id = ?',
+      displayName,
+      makeInitials(displayName),
+      bio,
+      file.id,
+      memberId,
+    )
+  } else {
+    await dbRun(
+      'UPDATE members SET name = ?, initials = ?, bio = ? WHERE id = ?',
+      displayName,
+      makeInitials(displayName),
+      bio,
+      memberId,
+    )
+  }
+
+  // Replace, don't accumulate: the previous photo is unreachable once replaced.
+  if (avatarId && current.avatar_id && current.avatar_id !== avatarId) {
+    await deleteStoredFiles([current.avatar_id]).catch(() => {})
+  }
+
+  await bumpVersion()
+  return okState(memberId, 'Profile updated')
+}
+
+async function updateRoomProfile(request: Request, memberId: string, roomId: string) {
+  const room = await memberRoom(roomId, memberId)
+  if (!room) return fail('Room not found.', 404)
+  if (room.owner_id !== memberId) {
+    return fail('Only the project leader can edit the group profile.', 403)
+  }
+
+  const body = await readBody(request)
+  const title = body?.title === undefined ? room.title : text(body.title).trim()
+  if (title.length < 2) return fail('Give the project a name first.')
+  if (title.length > 80) return fail('Keep the project name under 80 characters.')
+  const description =
+    body?.description === undefined ? room.description : text(body.description).trim()
+  if (description.length > 300) return fail('Keep the group description under 300 characters.')
+
+  const iconId = typeof body?.iconId === 'string' ? body.iconId : ''
+  let nextIconId = room.icon_id
+  if (iconId) {
+    const file = await fileById(iconId)
+    if (!file || file.owner_id !== memberId || file.room_id) {
+      return fail('That group icon could not be used.')
+    }
+    if (!file.type.startsWith('image/')) return fail('Group icons must be images.')
+    nextIconId = file.id
+    await dbRun('UPDATE files SET room_id = ? WHERE id = ?', roomId, file.id)
+  }
+
+  await dbRun(
+    'UPDATE rooms SET title = ?, description = ?, icon_id = ? WHERE id = ?',
+    title,
+    description,
+    nextIconId,
+    roomId,
+  )
+  if (iconId && room.icon_id && room.icon_id !== nextIconId) {
+    await deleteStoredFiles([room.icon_id]).catch(() => {})
+  }
+  await bumpVersion()
+  return okState(memberId, 'Group details updated')
+}
+
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/
+
+function dateOnly(value: unknown): string | null {
+  return typeof value === 'string' && DATE_ONLY.test(value) ? value : null
+}
+
+async function createPersonalTask(request: Request, memberId: string) {
+  const body = await readBody(request)
+  const title = text(body?.title).trim()
+  const description = text(body?.description).trim()
+  const requestedColor = text(body?.color) || 'teal'
+  const color = PERSONAL_TASK_COLORS.find((option) => option === requestedColor)
+  if (title.length < 2) return fail('Give the task a title first.')
+  if (title.length > 120) return fail('Keep the title under 120 characters.')
+  if (description.length > 2000) return fail('Keep the description under 2,000 characters.')
+  if (!color) {
+    return fail('Choose a valid task color.')
+  }
+
+  const attachmentId = text(body?.attachmentFileId) || null
+  if (attachmentId) {
+    const file = await fileById(attachmentId)
+    if (!file || file.owner_id !== memberId || file.room_id) {
+      return fail('That attachment could not be used.')
+    }
+  }
+
+  await dbRun(
+    `INSERT INTO personal_tasks
+       (id, member_id, title, description, color, due, done_at, attachment_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+    newId('my-task'),
+    memberId,
+    title,
+    description,
+    color,
+    dateOnly(body?.due),
+    attachmentId,
+    new Date().toISOString(),
+  )
+  await bumpVersion()
+  return okState(memberId, 'Task added')
+}
+
+async function updatePersonalTask(request: Request, memberId: string, taskId: string) {
+  const existing = await dbGet<{ title: string; due: string | null; done_at: string | null }>(
+    'SELECT title, due, done_at FROM personal_tasks WHERE id = ? AND member_id = ?',
+    taskId,
+    memberId,
+  )
+  if (!existing) return fail('Task not found.', 404)
+
+  const body = await readBody(request)
+  const title = body?.title === undefined ? existing.title : text(body.title).trim()
+  if (title.length < 2) return fail('Give the task a title first.')
+  if (title.length > 120) return fail('Keep the title under 120 characters.')
+  const due = body && 'due' in body ? dateOnly(body.due) : existing.due
+  const done = body?.done === undefined ? Boolean(existing.done_at) : Boolean(body.done)
+
+  await dbRun(
+    'UPDATE personal_tasks SET title = ?, due = ?, done_at = ? WHERE id = ? AND member_id = ?',
+    title,
+    due,
+    done ? (existing.done_at ?? new Date().toISOString()) : null,
+    taskId,
+    memberId,
+  )
+  await bumpVersion()
+  const message = body?.done === true ? 'Task completed' : body?.done === false ? 'Task reopened' : 'Task updated'
+  return okState(memberId, message)
+}
+
+async function deletePersonalTask(memberId: string, taskId: string) {
+  const existing = await dbGet<{ attachment_id: string | null }>(
+    'SELECT attachment_id FROM personal_tasks WHERE id = ? AND member_id = ?',
+    taskId,
+    memberId,
+  )
+  if (!existing) return fail('Task not found.', 404)
+  await dbRun('DELETE FROM personal_tasks WHERE id = ? AND member_id = ?', taskId, memberId)
+  if (existing.attachment_id) await deleteStoredFiles([existing.attachment_id])
+  await bumpVersion()
+  return okState(memberId, 'Task deleted')
+}
+
 async function requestReset(request: Request) {
   if (!DEV_PASSWORD_RESET_ENABLED) {
     return fail('Password reset is unavailable until email delivery is configured.', 503)
@@ -822,6 +1036,168 @@ async function removeRoom(memberId: string, roomId: string) {
   )
   await bumpVersion()
   return okState(memberId, `Left ${room.title}`)
+}
+
+async function removeRoomMember(
+  request: Request,
+  memberId: string,
+  roomId: string,
+  targetId: string,
+) {
+  const room = await memberRoom(roomId, memberId)
+  if (!room) return fail('Room not found.', 404)
+  if (room.owner_id !== memberId) {
+    return fail('Only the project leader can remove members.', 403)
+  }
+  if (targetId === room.owner_id) {
+    return fail('The project leader cannot be removed.', 403)
+  }
+  if (!(await isRoomMember(roomId, targetId))) {
+    return fail('That member is not in this room.', 404)
+  }
+
+  const body = await readBody(request)
+  const mode = text(body?.taskAction) === 'delete' ? 'delete' : 'reassign'
+
+  const rows = await dbAll<{
+    id: string
+    title: string
+    description: string | null
+    category: string
+    priority: string
+    points: number
+    assignees: string
+  }>(
+    'SELECT id, title, description, category, priority, points, assignees FROM tasks WHERE room_id = ? AND deleted_at IS NULL',
+    roomId,
+  )
+  const parsedRows = rows.map((row) => {
+    let assignees: string[] = []
+    try {
+      assignees = JSON.parse(row.assignees) as string[]
+    } catch {
+      assignees = []
+    }
+    return { ...row, assignees }
+  })
+  const owned = parsedRows.filter((row) => row.assignees.includes(targetId))
+
+  const targetName = await memberName(targetId)
+  const remaining = (
+    await dbAll<{ member_id: string }>(
+      'SELECT member_id FROM room_members WHERE room_id = ? AND member_id <> ?',
+      roomId,
+      targetId,
+    )
+  ).map((row) => row.member_id)
+
+  let assignments: TaskAssignment[] | null = null
+  let assignedByAi = false
+
+  if (mode === 'reassign' && owned.length > 0 && remaining.length > 0) {
+    const memberRows = await dbAll<{ id: string; name: string; role: string }>(
+      `SELECT id, name, role FROM members WHERE id IN (${remaining.map(() => '?').join(', ')})`,
+      ...remaining,
+    )
+    const workload = new Map<string, number>(remaining.map((id) => [id, 0]))
+    const ownedIds = new Set(owned.map((task) => task.id))
+    for (const task of parsedRows) {
+      if (ownedIds.has(task.id)) continue
+      for (const id of task.assignees) {
+        if (workload.has(id)) workload.set(id, (workload.get(id) ?? 0) + task.points)
+      }
+    }
+    const members = remaining.map((id) => {
+      const row = memberRows.find((member) => member.id === id)
+      return {
+        id,
+        name: row?.name ?? 'Member',
+        role: row?.role ?? 'Member',
+        workload: workload.get(id) ?? 0,
+      }
+    })
+
+    if (geminiConfigured() && allowAiRequest(memberId)) {
+      try {
+        const plan = await generateReassignmentPlan({
+          roomTitle: room.title,
+          roomDescription: room.description,
+          deadline: room.deadline,
+          members,
+          tasks: owned.map((task) => ({
+            id: task.id,
+            title: task.title,
+            description: task.description ?? '',
+            category: task.category,
+            priority: task.priority,
+            points: task.points,
+          })),
+        })
+        assignments = plan.assignments
+        assignedByAi = true
+      } catch (error) {
+        console.error('[G-Lab] Gemini handover failed, balancing locally', error)
+      }
+    }
+
+    if (!assignments) {
+      // Deterministic fallback: important, heavy tasks first, always to the
+      // member with the smallest running workload.
+      const running = new Map(members.map((member) => [member.id, member.workload]))
+      const order = [...owned].sort(
+        (a, b) =>
+          PRIORITIES.indexOf(a.priority as Priority) -
+            PRIORITIES.indexOf(b.priority as Priority) || b.points - a.points,
+      )
+      assignments = order.map((task) => {
+        const chosen = [...members].sort(
+          (a, b) => (running.get(a.id) ?? 0) - (running.get(b.id) ?? 0),
+        )[0]
+        if (!chosen) return { taskId: task.id, assigneeIds: [] }
+        running.set(chosen.id, (running.get(chosen.id) ?? 0) + task.points)
+        return { taskId: task.id, assigneeIds: [chosen.id] }
+      })
+    }
+  }
+
+  const taskCount = `${owned.length} task${owned.length === 1 ? '' : 's'}`
+  const now = new Date().toISOString()
+
+  await dbTransaction(async () => {
+    for (const task of owned) {
+      if (mode === 'delete') {
+        await dbRun('UPDATE tasks SET deleted_at = ? WHERE id = ?', now, task.id)
+        continue
+      }
+      const assigned = assignments?.find((entry) => entry.taskId === task.id)?.assigneeIds ?? []
+      // Only this member's tasks change; co-assignees keep their slot.
+      const next = Array.from(
+        new Set([...task.assignees.filter((id) => id !== targetId), ...assigned]),
+      )
+      if (next.length > 0) {
+        await dbRun('UPDATE tasks SET assignees = ? WHERE id = ?', JSON.stringify(next), task.id)
+      }
+    }
+
+    await dbRun('DELETE FROM room_members WHERE room_id = ? AND member_id = ?', roomId, targetId)
+    await addLog(
+      memberId,
+      roomId,
+      `Removed ${targetName}`,
+      mode === 'delete'
+        ? `Deleted ${taskCount} assigned to them when they were removed from ${room.title}.`
+        : `Handed over ${taskCount} to the remaining team${assignedByAi ? ' with Gemini' : ' by balanced workload'} after they left ${room.title}.`,
+      'progress',
+    )
+  })
+
+  await bumpVersion()
+  return okState(
+    memberId,
+    mode === 'delete'
+      ? `${targetName} removed · ${taskCount} deleted`
+      : `${targetName} removed · ${taskCount} handed over${assignedByAi ? ' by Gemini' : ''}`,
+  )
 }
 
 async function createTask(request: Request, memberId: string, roomId: string) {
@@ -1383,12 +1759,26 @@ async function serveFile(memberId: string | null, fileId: string) {
   const file = await fileById(fileId)
   if (!file) return fail('File not found.', 404)
 
-  const allowed = file.room_id
+  let allowed = file.room_id
     ? Boolean(memberId && (await isRoomMember(file.room_id, memberId)))
     : file.owner_id === memberId
+  if (!allowed && memberId) {
+    allowed = Boolean(await dbGet('SELECT 1 FROM members WHERE avatar_id = ?', file.id))
+  }
+  if (!allowed && memberId) {
+    allowed = Boolean(
+      await dbGet(
+        `SELECT 1 FROM direct_messages
+         WHERE attachment_id = ? AND (member_id = ? OR recipient_id = ?)`,
+        file.id,
+        memberId,
+        memberId,
+      ),
+    )
+  }
   if (!allowed) return fail('You do not have access to this file.', 403)
 
-  const inline = /^image\/|^application\/pdf$/.test(file.type)
+  const inline = /^image\/|^video\/|^application\/pdf$/.test(file.type)
   const disposition = `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(
     file.name,
   )}`
@@ -1505,6 +1895,76 @@ async function markNotificationsRead(request: Request, memberId: string) {
 
   await bumpVersion()
   return okState(memberId, ids.length ? 'Notification marked as read' : 'Notifications cleared')
+}
+
+async function sendRoomMessage(request: Request, memberId: string, roomId: string) {
+  const room = await memberRoom(roomId, memberId)
+  if (!room) return fail('Room not found.', 404)
+
+  const body = await readBody(request)
+  const message = text(body?.body).trim()
+  const attachment = await chatAttachment(memberId, body?.attachmentId)
+  if (!attachment.ok) return fail(attachment.error)
+  if (!message && !attachment.id) return fail('Write a message or attach a file first.')
+  if (message.length > 500) return fail('Keep messages under 500 characters.')
+
+  await dbRun(
+    'INSERT INTO room_messages (id, room_id, member_id, body, attachment_id, at) VALUES (?, ?, ?, ?, ?, ?)',
+    newId('message'),
+    roomId,
+    memberId,
+    message,
+    attachment.id,
+    new Date().toISOString(),
+  )
+  if (attachment.id) {
+    await dbRun('UPDATE files SET room_id = ? WHERE id = ? AND owner_id = ?', roomId, attachment.id, memberId)
+  }
+  await bumpVersion()
+  return okState(memberId, 'Message sent')
+}
+
+async function chatAttachment(memberId: string, value: unknown) {
+  const id = text(value).trim()
+  if (!id) return { ok: true as const, id: null }
+  const file = await dbGet<{ id: string; owner_id: string; type: string }>(
+    'SELECT id, owner_id, type FROM files WHERE id = ?',
+    id,
+  )
+  if (!file || file.owner_id !== memberId) {
+    return { ok: false as const, error: 'That attachment does not belong to you.' }
+  }
+  if (!/^(image|video)\//.test(file.type)) {
+    return { ok: false as const, error: 'Only images and videos can be sent in chat.' }
+  }
+  return { ok: true as const, id: file.id }
+}
+
+async function sendDirectMessage(request: Request, memberId: string, recipientId: string) {
+  if (recipientId === memberId) return fail('You cannot send a direct message to yourself.')
+  const recipient = await dbGet('SELECT 1 FROM members WHERE id = ?', recipientId)
+  if (!recipient) return fail('Member not found.', 404)
+
+  const body = await readBody(request)
+  const message = text(body?.body).trim()
+  const attachment = await chatAttachment(memberId, body?.attachmentId)
+  if (!attachment.ok) return fail(attachment.error)
+  if (!message && !attachment.id) return fail('Write a message or attach a file first.')
+  if (message.length > 500) return fail('Keep messages under 500 characters.')
+
+  await dbRun(
+    `INSERT INTO direct_messages
+       (id, member_id, recipient_id, body, attachment_id, at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    newId('dm'),
+    memberId,
+    recipientId,
+    message,
+    attachment.id,
+    new Date().toISOString(),
+  )
+  await bumpVersion()
+  return okState(memberId, 'Message sent')
 }
 
 async function importRoomData(request: Request, memberId: string, roomId: string) {
@@ -1720,6 +2180,102 @@ async function resetRoomData(memberId: string, roomId: string) {
   return okState(memberId, `${room.title} data reset`)
 }
 
+/** Shared Gemini context builder for splitting tasks and drafting a single to-do. */
+async function planRoomTasks(
+  memberId: string,
+  roomId: string,
+  notes: string,
+  count: number,
+  sourceTask?: SplitSourceTask,
+) {
+  const room = await roomById(roomId)
+  if (!room) throw new GeminiPlanError('Room not found.', 404)
+
+  const state = await buildState(memberId)
+  const roomState = state.rooms.find((item) => item.id === roomId)
+  if (!roomState) throw new GeminiPlanError('Room not found.', 404)
+
+  const members = roomState.memberIds
+    .map((id) => state.members.find((member) => member.id === id))
+    .filter((member): member is NonNullable<typeof member> => Boolean(member))
+  const existingTasks = roomState.tasks.map((task) => ({
+    title: task.title,
+    status: STATUS_LABEL[task.status],
+    assignees: task.assignees.map(
+      (id) => state.members.find((member) => member.id === id)?.name ?? 'Member',
+    ),
+  }))
+
+  return generateTaskPlan({
+    roomTitle: room.title,
+    roomDescription: room.description,
+    deadline: room.deadline,
+    today: isoDate(new Date()),
+    ownerId: room.owner_id,
+    members: members.map((member) => ({
+      id: member.id,
+      name: member.name,
+      role: member.role,
+    })),
+    existingTasks,
+    notes,
+    count,
+    sourceTask,
+  })
+}
+
+/** Breaks one existing task into smaller tasks; never invents work from context. */
+async function splitExistingTask(request: Request, memberId: string, taskId: string) {
+  const row = await dbGet<{
+    id: string
+    room_id: string
+    title: string
+    description: string | null
+    category: string
+    priority: string
+    points: number
+  }>(
+    'SELECT id, room_id, title, description, category, priority, points FROM tasks WHERE id = ? AND deleted_at IS NULL',
+    taskId,
+  )
+  if (!row) return fail('Task not found.', 404)
+
+  const room = await memberRoom(row.room_id, memberId)
+  if (!room) return fail('Room not found.', 404)
+  if (room.owner_id !== memberId) {
+    return fail('Only the project leader can split tasks.', 403)
+  }
+  if (!geminiConfigured()) {
+    return fail(
+      'Gemini is not configured on the server. Add GEMINI_API_KEY to .env and restart.',
+      503,
+    )
+  }
+  if (!allowAiRequest(memberId)) {
+    return fail('You have reached the AI request limit. Try again in a minute.', 429)
+  }
+
+  const body = await readBody(request)
+  const count = Math.min(6, Math.max(2, Math.round(num(body?.count) ?? 3)))
+
+  try {
+    const plan = await planRoomTasks(memberId, row.room_id, '', count, {
+      title: row.title,
+      description: row.description ?? '',
+      category: row.category,
+      priority: row.priority,
+      points: row.points,
+    })
+    return json({ ok: true, model: plan.model, tasks: plan.tasks })
+  } catch (error) {
+    if (error instanceof GeminiPlanError) {
+      return fail(error.message, error.status)
+    }
+    console.error('[G-Lab] Gemini task split failed', error)
+    return fail('Could not split that task with Gemini right now.', 502)
+  }
+}
+
 async function splitTasksWithAi(request: Request, memberId: string, roomId: string) {
   const room = await memberRoom(roomId, memberId)
   if (!room) return fail('Room not found.', 404)
@@ -1741,37 +2297,8 @@ async function splitTasksWithAi(request: Request, memberId: string, roomId: stri
   const requestedCount = Math.round(num(body?.count) ?? 5)
   const count = Math.min(8, Math.max(3, requestedCount))
 
-  const state = await buildState(memberId)
-  const roomState = state.rooms.find((item) => item.id === roomId)
-  if (!roomState) return fail('Room not found.', 404)
-
-  const members = roomState.memberIds
-    .map((id) => state.members.find((member) => member.id === id))
-    .filter((member): member is NonNullable<typeof member> => Boolean(member))
-  const existingTasks = roomState.tasks.map((task) => ({
-    title: task.title,
-    status: STATUS_LABEL[task.status],
-    assignees: task.assignees.map(
-      (id) => state.members.find((member) => member.id === id)?.name ?? 'Member',
-    ),
-  }))
-
   try {
-    const plan = await generateTaskPlan({
-      roomTitle: room.title,
-      roomDescription: room.description,
-      deadline: room.deadline,
-      today: isoDate(new Date()),
-      ownerId: room.owner_id,
-      members: members.map((member) => ({
-        id: member.id,
-        name: member.name,
-        role: member.role,
-      })),
-      existingTasks,
-      notes,
-      count,
-    })
+    const plan = await planRoomTasks(memberId, roomId, notes, count)
     return json({ ok: true, model: plan.model, tasks: plan.tasks })
   } catch (error) {
     if (error instanceof GeminiPlanError) {
@@ -1812,12 +2339,21 @@ export async function handleRequest(request: Request): Promise<Response> {
 
       if (method === 'GET' && path === '/api/events') {
         if (!memberId) return fail('Sign in first.', 401)
-        return eventStream(request)
+        return eventStream(
+          request,
+          memberId,
+          new URL(request.url).searchParams.get('clientId') ?? '',
+        )
       }
 
       if (method === 'POST' && path === '/api/presence') {
         if (!memberId) return fail('Sign in first.', 401)
         return presencePing(request, memberId)
+      }
+
+      if (method === 'POST' && path === '/api/presence/leave') {
+        if (!memberId) return fail('Sign in first.', 401)
+        return presenceLeave(request, memberId)
       }
 
       if (method === 'POST' && path === '/api/blob/upload') {
@@ -1838,9 +2374,20 @@ export async function handleRequest(request: Request): Promise<Response> {
 
       if (method === 'POST' && path === '/api/rooms') return createRoom(request, memberId)
       if (method === 'POST' && path === '/api/rooms/join') return joinRoom(request, memberId)
+      if (method === 'PATCH' && path === '/api/profile') {
+        return updateProfile(request, memberId)
+      }
       if (method === 'POST' && path === '/api/notifications/read') {
         return markNotificationsRead(request, memberId)
       }
+
+      if (method === 'POST' && path === '/api/my-tasks') {
+        return createPersonalTask(request, memberId)
+      }
+
+      const myTask = path.match(/^\/api\/my-tasks\/([A-Za-z0-9-]+)$/)
+      if (myTask && method === 'PATCH') return updatePersonalTask(request, memberId, myTask[1])
+      if (myTask && method === 'DELETE') return deletePersonalTask(memberId, myTask[1])
 
       const commentDelete = path.match(/^\/api\/comments\/([A-Za-z0-9-]+)$/)
       if (method === 'DELETE' && commentDelete) {
@@ -1852,14 +2399,41 @@ export async function handleRequest(request: Request): Promise<Response> {
         return removeRoom(memberId, roomDelete[1])
       }
 
+      const roomMember = path.match(
+        /^\/api\/rooms\/([A-Za-z0-9-]+)\/members\/([A-Za-z0-9-]+)$/,
+      )
+      if (method === 'DELETE' && roomMember) {
+        return removeRoomMember(request, memberId, roomMember[1], roomMember[2])
+      }
+
       const roomTasks = path.match(/^\/api\/rooms\/([A-Za-z0-9-]+)\/tasks$/)
       if (method === 'POST' && roomTasks) {
         return createTask(request, memberId, roomTasks[1])
       }
 
+      const roomMessages = path.match(/^\/api\/rooms\/([A-Za-z0-9-]+)\/messages$/)
+      if (method === 'POST' && roomMessages) {
+        return sendRoomMessage(request, memberId, roomMessages[1])
+      }
+
+      const roomProfile = path.match(/^\/api\/rooms\/([A-Za-z0-9-]+)\/profile$/)
+      if (method === 'PATCH' && roomProfile) {
+        return updateRoomProfile(request, memberId, roomProfile[1])
+      }
+
+      const directMessages = path.match(/^\/api\/dms\/([A-Za-z0-9-]+)\/messages$/)
+      if (method === 'POST' && directMessages) {
+        return sendDirectMessage(request, memberId, directMessages[1])
+      }
+
       const roomAi = path.match(/^\/api\/rooms\/([A-Za-z0-9-]+)\/ai\/split$/)
       if (method === 'POST' && roomAi) {
         return splitTasksWithAi(request, memberId, roomAi[1])
+      }
+
+      const taskAiSplit = path.match(/^\/api\/tasks\/([A-Za-z0-9-]+)\/ai\/split$/)
+      if (method === 'POST' && taskAiSplit) {
+        return splitExistingTask(request, memberId, taskAiSplit[1])
       }
 
       const roomData = path.match(/^\/api\/rooms\/([A-Za-z0-9-]+)\/(import|reset)$/)
@@ -1908,6 +2482,8 @@ if (import.meta.main) {
   const server = Bun.serve({
     port: PORT,
     hostname: '127.0.0.1',
+    // SSE heartbeats are 20s apart; the default 10s idle timeout would drop them.
+    idleTimeout: 60,
     fetch: handleRequest,
   })
   console.log(`[G-Lab] API listening on http://127.0.0.1:${server.port}`)

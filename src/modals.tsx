@@ -1,25 +1,34 @@
 import { useState, type ChangeEvent, type FormEvent } from 'react'
 import {
+  AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   Calendar,
+  Camera,
   Check,
   Clock,
   Copy,
   Download,
   History,
+  Loader2,
   LogOut,
   MessageSquare,
   Paperclip,
   Pencil,
   RefreshCw,
   RotateCcw,
+  Save,
+  Scale,
   Send,
+  Sparkles,
   Trash2,
   Upload,
+  UserMinus,
   Users,
 } from 'lucide-react'
-import type { Category, Member, Priority, Room, Task } from './types'
+import type { AiTaskProposal, Category, Member, Priority, Room, Task } from './types'
 import { useStore } from './lib/store'
+import { api } from './lib/api'
 import {
   canDeleteComment,
   canDeleteSubmission,
@@ -46,6 +55,17 @@ import {
   taskRecap,
 } from './lib/selectors'
 import { Avatar, Modal, ProgressBar } from './components/ui'
+import { AiPlanReview } from './components/AiPlanReview'
+import { ImageCropModal } from './components/ImageCropModal'
+import { MemberProfileModal } from './components/ProfileModal'
+import { ConfirmDialog } from './notifications'
+import {
+  balanceProposals,
+  normalizeProposals,
+  toTaskDrafts,
+  toggleProposalAssignee,
+} from './lib/aiPlan'
+import { balanceAssigneeIds } from './lib/board'
 
 export { AiSplitModal } from './components/AiSplitModal'
 
@@ -199,7 +219,7 @@ export function AddTaskModal({
   room: Room
   onClose: () => void
 }) {
-  const { addTask, state } = useStore()
+  const { addTask, addTasks, updateTask, notify, state } = useStore()
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
   const [priority, setPriority] = useState<Priority>('med')
@@ -212,10 +232,25 @@ export function AddTaskModal({
   const [attachmentError, setAttachmentError] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [aiMode, setAiMode] = useState(false)
+  const [aiNotes, setAiNotes] = useState('')
+  const [aiCount, setAiCount] = useState(5)
+  const [aiBusy, setAiBusy] = useState(false)
+  const [aiAdding, setAiAdding] = useState(false)
+  const [aiError, setAiError] = useState('')
+  const [aiModel, setAiModel] = useState('')
+  const [proposals, setProposals] = useState<AiTaskProposal[] | null>(null)
+  const [selected, setSelected] = useState<Set<number>>(new Set())
+  const [balancingExisting, setBalancingExisting] = useState(false)
+  const [confirmExistingBalance, setConfirmExistingBalance] = useState(false)
 
+  const isLeader = room.ownerId === state.sessionUserId
   const candidates = room.memberIds
     .map((id) => memberById(state.members, id))
     .filter((member): member is Member => Boolean(member))
+  const eligibleExistingTasks = room.tasks.filter(
+    (task) => task.status === 'todo' && (task.submissions?.length ?? 0) === 0,
+  )
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault()
@@ -266,29 +301,325 @@ export function AddTaskModal({
     )
   }
 
+  function setPlanMode(next: boolean) {
+    setAiMode(next)
+    setProposals(null)
+    setSelected(new Set())
+    setAiError('')
+  }
+
+  async function generatePlan(event?: FormEvent) {
+    event?.preventDefault()
+    if (aiBusy) return
+    setAiBusy(true)
+    setAiError('')
+    try {
+      const result = await api.splitTasks(room.id, { notes: aiNotes, count: aiCount })
+      if (!result.ok || !Array.isArray(result.tasks) || result.tasks.length === 0) {
+        setAiError(result.error ?? 'Gemini did not return any tasks. Try again.')
+        return
+      }
+      const nextProposals = normalizeProposals(result.tasks, room.memberIds, room.ownerId)
+      setProposals(nextProposals)
+      setSelected(new Set(nextProposals.map((_, index) => index)))
+      setAiModel(result.model ?? 'Gemini')
+    } catch {
+      setAiError('Could not reach Gemini. Check the server and try again.')
+    } finally {
+      setAiBusy(false)
+    }
+  }
+
+  function toggleProposal(index: number) {
+    setSelected((previous) => {
+      const next = new Set(previous)
+      if (next.has(index)) next.delete(index)
+      else next.add(index)
+      return next
+    })
+  }
+
+  function handleToggleProposalAssignee(index: number, memberId: string) {
+    const current = proposals?.[index]
+    if (!current) return
+    if (current.assigneeIds.length === 1 && current.assigneeIds[0] === memberId) {
+      setAiError('Each task needs at least one assignee.')
+      return
+    }
+    setAiError('')
+    setProposals((items) => (items ? toggleProposalAssignee(items, index, memberId) : items))
+  }
+
+  function balanceProposalAssignments() {
+    if (!proposals) return
+    setProposals(
+      balanceProposals(
+        proposals,
+        candidates,
+        room.tasks.map((task) => ({ assignees: task.assignees, points: task.points })),
+      ),
+    )
+    setAiError('')
+    notify('Balanced the AI task assignments against the current room workload.')
+  }
+
+  async function balanceExistingAssignments() {
+    if (balancingExisting || eligibleExistingTasks.length === 0) return
+    setBalancingExisting(true)
+    const eligibleIds = new Set(eligibleExistingTasks.map((task) => task.id))
+    const fixedTasks = room.tasks.filter((task) => !eligibleIds.has(task.id))
+    const assignments = balanceAssigneeIds(
+      eligibleExistingTasks.map((task) => ({
+        assignees: task.assignees,
+        points: task.points,
+      })),
+      candidates,
+      fixedTasks.map((task) => ({ assignees: task.assignees, points: task.points })),
+    )
+    let updated = 0
+    let failed = 0
+
+    for (const [index, task] of eligibleExistingTasks.entries()) {
+      const assignees = assignments[index]
+      if (
+        task.assignees.length === assignees.length &&
+        task.assignees.every((id) => assignees.includes(id))
+      ) {
+        continue
+      }
+
+      const result = await updateTask(task.id, { assignees })
+      if (result.ok) updated += 1
+      else failed += 1
+    }
+
+    setBalancingExisting(false)
+    if (failed > 0) {
+      notify(`Balanced ${updated} tasks, but ${failed} assignments could not be updated.`)
+    } else if (updated > 0) {
+      notify(`Balanced assignments for ${updated} To-do tasks.`)
+    } else {
+      notify('The existing To-do workload is already balanced.')
+    }
+  }
+
+  async function addSelectedProposals() {
+    if (!proposals || aiAdding) return
+    const chosen = proposals.filter((_, index) => selected.has(index))
+    if (!chosen.length) {
+      setAiError('Select at least one task to add.')
+      return
+    }
+
+    setAiError('')
+    setAiAdding(true)
+    const result = await addTasks(room.id, toTaskDrafts(chosen))
+    setAiAdding(false)
+
+    if (!result.ok) {
+      // Partial success is reported by the store; closing avoids duplicate retries.
+      if (result.added > 0) {
+        onClose()
+        return
+      }
+      setAiError(result.error ?? 'Could not add the selected tasks.')
+      return
+    }
+
+    onClose()
+  }
+
   return (
+    <>
     <Modal
       title="Add a new to-do"
       subtitle="Create a task for your project room."
       onClose={onClose}
       footer={
-        <>
-          <button type="button" onClick={onClose} className="secondary-btn">
-            Cancel
-          </button>
-          <button
-            type="submit"
-            form="add-task-form"
-            disabled={!title.trim() || busy}
-            className="primary-btn"
-          >
-            <ArrowRight size={14} />
-            {busy ? 'Adding…' : 'Add to board'}
-          </button>
-        </>
+        aiMode && isLeader ? (
+          proposals ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setProposals(null)
+                  setSelected(new Set())
+                  setAiError('')
+                }}
+                className="secondary-btn mr-auto"
+              >
+                <ArrowLeft size={13} />
+                Back
+              </button>
+              <button
+                type="button"
+                onClick={() => void addSelectedProposals()}
+                disabled={aiAdding || selected.size === 0}
+                className="primary-btn"
+              >
+                {aiAdding ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />}
+                {aiAdding
+                  ? 'Adding…'
+                  : `Add ${selected.size} task${selected.size === 1 ? '' : 's'} to board`}
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => setConfirmExistingBalance(true)}
+                disabled={balancingExisting || eligibleExistingTasks.length === 0}
+                className="secondary-btn mr-auto"
+              >
+                {balancingExisting ? (
+                  <Loader2 size={14} className="animate-spin" />
+                ) : (
+                  <Scale size={14} />
+                )}
+                {balancingExisting ? 'Balancing…' : 'Balance existing workload'}
+              </button>
+              <button type="button" onClick={onClose} className="secondary-btn">
+                Cancel
+              </button>
+              <button
+                type="submit"
+                form="ai-plan-form"
+                disabled={aiBusy}
+                className="primary-btn"
+              >
+                {aiBusy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
+                {aiBusy ? 'Asking Gemini…' : 'Generate with Gemini'}
+              </button>
+            </>
+          )
+        ) : (
+          <>
+            <button type="button" onClick={onClose} className="secondary-btn">
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="add-task-form"
+              disabled={!title.trim() || busy}
+              className="primary-btn"
+            >
+              <ArrowRight size={14} />
+              {busy ? 'Adding…' : 'Add to board'}
+            </button>
+          </>
+        )
       }
     >
-      <form id="add-task-form" className="space-y-4" onSubmit={handleSubmit}>
+      <div className="space-y-4">
+        <div className="border border-slate-200 bg-slate-50/70 px-3 py-3">
+          <p className="text-[11px] font-bold uppercase tracking-[.12em] text-slate-400">
+            How do you want to start?
+          </p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button
+              type="button"
+              aria-pressed={!aiMode}
+              onClick={() => setPlanMode(false)}
+              className={`flex items-center gap-1.5 border px-2.5 py-1.5 text-[11px] font-bold transition ${
+                aiMode
+                  ? 'border-slate-200 bg-white text-slate-500 hover:border-slate-300'
+                  : 'border-teal-300 bg-white text-teal-700'
+              }`}
+            >
+              <Pencil size={12} />
+              Write it myself
+            </button>
+            {isLeader && (
+              <button
+                type="button"
+                aria-pressed={aiMode}
+                onClick={() => setPlanMode(true)}
+                className={`flex items-center gap-1.5 border px-2.5 py-1.5 text-[11px] font-bold transition ${
+                  aiMode
+                    ? 'border-teal-300 bg-white text-teal-700'
+                    : 'border-slate-200 bg-white text-slate-500 hover:border-slate-300'
+                }`}
+              >
+                <Sparkles size={12} />
+                Plan with Gemini
+              </button>
+            )}
+          </div>
+        </div>
+
+        {aiMode && isLeader ? (
+          proposals ? (
+            <AiPlanReview
+              proposals={proposals}
+              members={candidates}
+              selected={selected}
+              onToggle={toggleProposal}
+              onToggleAssignee={handleToggleProposalAssignee}
+              onBalance={balanceProposalAssignments}
+              onRegenerate={() => void generatePlan()}
+              busy={aiBusy}
+              error={aiError}
+            />
+          ) : (
+            <form id="ai-plan-form" className="space-y-4" onSubmit={generatePlan}>
+              <div className="flex items-start gap-2.5 border border-teal-100 bg-teal-50/60 px-3 py-2.5">
+                <Sparkles size={14} className="mt-0.5 shrink-0 text-teal-600" />
+                <p className="text-[11px] leading-relaxed text-teal-800">
+                  Gemini reads this room’s title, description, deadline, members and existing task
+                  titles. Files and attachments are never sent.
+                </p>
+              </div>
+
+              <label className="field-label">
+                Project brief or meeting notes{' '}
+                <span className="font-normal text-slate-400">(optional)</span>
+                <textarea
+                  className="field min-h-[90px] resize-y"
+                  value={aiNotes}
+                  onChange={(event) => setAiNotes(event.target.value)}
+                  placeholder="e.g. We need a registration flow, an event detail page, and a demo checklist before Dec 12."
+                  maxLength={1200}
+                />
+              </label>
+
+              <div className="grid gap-3 sm:grid-cols-[160px_1fr]">
+                <label className="field-label">
+                  Number of tasks
+                  <select
+                    className="field"
+                    value={aiCount}
+                    onChange={(event) => setAiCount(Number(event.target.value))}
+                  >
+                    {[3, 4, 5, 6, 7, 8].map((value) => (
+                      <option key={value} value={value}>
+                        {value} tasks
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="border border-slate-200 bg-slate-50 px-3 py-2.5">
+                  <p className="text-[10px] font-bold uppercase tracking-[.12em] text-slate-400">
+                    Room context
+                  </p>
+                  <p className="mt-1 truncate text-[11px] font-bold text-slate-700">
+                    {room.title}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-500">
+                    {room.tasks.length} existing task{room.tasks.length === 1 ? '' : 's'} ·
+                    Deadline {formatShort(room.deadline)}
+                  </p>
+                </div>
+              </div>
+
+              {aiError && <p className="text-xs font-semibold text-rose-600">{aiError}</p>}
+              <p className="text-[11px] leading-relaxed text-slate-400">
+                Gemini returns proposals only. Nothing is added until you review and select the
+                tasks{aiModel ? ` · ${aiModel}` : ''}.
+              </p>
+            </form>
+          )
+        ) : (
+          <form id="add-task-form" className="space-y-4" onSubmit={handleSubmit}>
           <label className="field-label">
             To-do title
             <input
@@ -440,8 +771,23 @@ export function AddTaskModal({
           <p className="border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500">
             Added to To-do · Due {formatShort(due)} · {points} pts · 23:59 WIB
           </p>
-      </form>
+          </form>
+        )}
+      </div>
     </Modal>
+    {confirmExistingBalance && (
+      <ConfirmDialog
+        title="Balance existing workload?"
+        subtitle={`${eligibleExistingTasks.length} To-do task${eligibleExistingTasks.length === 1 ? '' : 's'} will be considered.`}
+        confirmLabel="Balance tasks"
+        onConfirm={() => void balanceExistingAssignments()}
+        onClose={() => setConfirmExistingBalance(false)}
+      >
+        Only unstarted To-do tasks without submissions will be reassigned. Tasks already in
+        progress, awaiting approval, or completed will stay unchanged.
+      </ConfirmDialog>
+    )}
+    </>
   )
 }
 
@@ -508,66 +854,244 @@ export function RecapModal({ room, onClose }: { room: Room; onClose: () => void 
 }
 
 export function MembersModal({ room, onClose }: { room: Room; onClose: () => void }) {
-  const { state, currentUser } = useStore()
+  const { state, currentUser, onlineIds, removeMember } = useStore()
+  const [profileMember, setProfileMember] = useState<Member | null>(null)
+  const [removing, setRemoving] = useState<Member | null>(null)
+  const [step, setStep] = useState<'confirm' | 'tasks'>('confirm')
+  const [taskMode, setTaskMode] = useState<'delete' | 'reassign'>('reassign')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
   const members = room.memberIds
     .map((id) => memberById(state.members, id))
     .filter((m): m is Member => Boolean(m))
   const contrib = contribution(room, state.members)
+  const onlineCount = members.filter((member) => onlineIds.includes(member.id)).length
+  const isLeader = room.ownerId === currentUser?.id
+  const removalTasks = removing
+    ? room.tasks.filter((task) => task.assignees.includes(removing.id))
+    : []
+
+  function startRemoval(member: Member) {
+    setRemoving(member)
+    setStep('confirm')
+    setTaskMode('reassign')
+    setError('')
+  }
+
+  async function confirmRemoval() {
+    if (!removing || busy) return
+    setBusy(true)
+    setError('')
+    const result = await removeMember(room.id, removing.id, { taskAction: taskMode })
+    setBusy(false)
+    if (!result.ok) {
+      setError(result.error ?? 'Could not remove that member.')
+      return
+    }
+    setRemoving(null)
+  }
 
   return (
-    <Modal
-      title="Project participants"
-      subtitle={`${members.length} active member${members.length === 1 ? '' : 's'} in this workspace`}
-      onClose={onClose}
-      footer={
-        <button type="button" onClick={onClose} className="secondary-btn">
-          Close
-        </button>
-      }
-    >
-      <ul className="space-y-2">
-        {members.map((member) => {
-          const share = contrib.rows.find((row) => row.member.id === member.id)
-          return (
-            <li
-              key={member.id}
-              className="flex items-center gap-3 border border-slate-200 px-3 py-2.5"
-            >
-              <Avatar member={member} size="lg" />
-              <div className="min-w-0 flex-1">
-                <p className="flex items-center gap-1.5 truncate text-[11px] font-bold text-slate-800">
-                  {member.name}
-                  {member.id === currentUser?.id && (
-                    <span className="bg-teal-50 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-[.1em] text-teal-700">
-                      You
-                    </span>
-                  )}
-                  {room.ownerId === member.id && (
-                    <span className="bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-[.1em] text-slate-500">
-                      Leader
-                    </span>
-                  )}
-                </p>
-                <p className="truncate text-xs text-slate-400">{member.role}</p>
-              </div>
-              <div className="text-right">
-                <p className="flex items-center gap-1 text-[11px] font-bold text-emerald-600">
-                  <span className="size-1.5 bg-emerald-500" />
-                  Active
-                </p>
-                <p className="mt-0.5 text-[11px] text-slate-400">{share?.pct ?? 0}% of done</p>
-              </div>
-            </li>
-          )
-        })}
-      </ul>
+    <>
+      <Modal
+        title="Project participants"
+        subtitle={`${onlineCount} online · ${members.length} member${members.length === 1 ? '' : 's'} in this workspace`}
+        onClose={onClose}
+        footer={
+          <button type="button" onClick={onClose} className="secondary-btn">
+            Close
+          </button>
+        }
+      >
+        <ul className="space-y-2">
+          {members.map((member) => {
+            const share = contrib.rows.find((row) => row.member.id === member.id)
+            const online = onlineIds.includes(member.id)
+            const removable = isLeader && member.id !== room.ownerId
+            return (
+              <li key={member.id}>
+                <div className="group relative flex items-center gap-2 border border-slate-200 pr-2 transition hover:border-teal-300 hover:bg-teal-50/40">
+                <button
+                  type="button"
+                  onClick={() => setProfileMember(member)}
+                  className="flex min-w-0 flex-1 items-center gap-3 px-3 py-2.5 text-left"
+                >
+                  <Avatar member={member} size="lg" />
+                  <div className="min-w-0 flex-1">
+                    <p className="flex items-center gap-1.5 truncate text-[11px] font-bold text-slate-800">
+                      {member.name}
+                      {member.id === currentUser?.id && (
+                        <span className="bg-teal-50 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-[.1em] text-teal-700">
+                          You
+                        </span>
+                      )}
+                      {room.ownerId === member.id && (
+                        <span className="bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-[.1em] text-slate-500">
+                          Leader
+                        </span>
+                      )}
+                    </p>
+                    <p className="truncate text-xs text-slate-400">{member.bio || `@${member.username ?? member.id}`}</p>
+                  </div>
+                  {/* The remove button is absolutely positioned, so it never reserves
+                      width: the status sits flush right like any other row until the
+                      button appears, then slides left without reflowing the row. */}
+                  <div
+                    className={`text-right transition-transform duration-150 ${
+                      removable
+                        ? 'group-hover:-translate-x-7 group-focus-within:-translate-x-7 [@media(hover:none)]:-translate-x-7'
+                        : ''
+                    }`}
+                  >
+                    <p
+                      className={`flex items-center justify-end gap-1 text-[11px] font-bold ${
+                        online ? 'text-emerald-600' : 'text-slate-400'
+                      }`}
+                    >
+                      <span className={`size-1.5 ${online ? 'bg-emerald-500' : 'bg-slate-300'}`} />
+                      {online ? 'Active' : 'Offline'}
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-slate-400">{share?.pct ?? 0}% of done</p>
+                  </div>
+                </button>
+                {removable && (
+                  <button
+                    type="button"
+                    onClick={() => startRemoval(member)}
+                    aria-label={`Remove ${member.name} from this room`}
+                    title="Remove from room"
+                    className="absolute right-1 top-1/2 -translate-y-1/2 p-1.5 text-slate-300 opacity-0 transition hover:bg-rose-50 hover:text-rose-600 focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 [@media(hover:none)]:opacity-100"
+                  >
+                    <UserMinus size={14} />
+                  </button>
+                )}
+                </div>
+              </li>
+            )
+          })}
+        </ul>
 
-      <div className="mt-4 flex items-center gap-2 border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-500">
-        <Users size={13} />
-        Share code <strong className="font-bold tracking-[.08em] text-slate-700">{room.code}</strong>{' '}
-        to invite teammates.
-      </div>
-    </Modal>
+        <div className="mt-4 flex items-center gap-2 border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-500">
+          <Users size={13} />
+          Share code <strong className="font-bold tracking-[.08em] text-slate-700">{room.code}</strong>{' '}
+          to invite teammates.
+        </div>
+      </Modal>
+
+      {removing && (
+        <Modal
+          title={
+            step === 'confirm'
+              ? `Remove ${removing.name}?`
+              : `What about ${removing.name}'s tasks?`
+          }
+          subtitle={room.title}
+          width="md"
+          onClose={() => setRemoving(null)}
+          footer={
+            step === 'confirm' ? (
+              <>
+                <button type="button" className="secondary-btn" onClick={() => setRemoving(null)}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStep('tasks')}
+                  className="flex items-center gap-1.5 bg-rose-600 px-3.5 py-2 text-[11px] font-bold text-white transition hover:bg-rose-700"
+                >
+                  <UserMinus size={13} />
+                  Remove member
+                </button>
+              </>
+            ) : (
+              <>
+                <button type="button" className="secondary-btn" onClick={() => setStep('confirm')}>
+                  Back
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void confirmRemoval()}
+                  disabled={busy}
+                  className="flex items-center gap-1.5 bg-rose-600 px-3.5 py-2 text-[11px] font-bold text-white transition hover:bg-rose-700 disabled:opacity-60"
+                >
+                  <UserMinus size={13} />
+                  {busy
+                    ? 'Removing…'
+                    : taskMode === 'delete'
+                      ? 'Delete tasks & remove'
+                      : 'Hand over with AI'}
+                </button>
+              </>
+            )
+          }
+        >
+          {step === 'confirm' ? (
+            <div className="space-y-3">
+              <div className="flex items-start gap-3 border border-rose-200 bg-rose-50 px-3 py-3">
+                <AlertTriangle size={14} className="mt-0.5 shrink-0 text-rose-600" />
+                <p className="text-[11px] leading-relaxed text-rose-800">
+                  {removing.name} loses access to this room and its chat immediately. Their
+                  account stays intact — you can invite them again with the room code.
+                </p>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                You will choose what happens to their {removalTasks.length} task
+                {removalTasks.length === 1 ? '' : 's'} in the next step.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <p className="text-xs leading-relaxed text-slate-600">
+                {removalTasks.length > 0
+                  ? `${removing.name} has ${removalTasks.length} task${removalTasks.length === 1 ? '' : 's'} on this board. Pick how to hand them over — tasks of other members are not touched.`
+                  : `${removing.name} has no tasks on this board, so nothing needs moving.`}
+              </p>
+              <label className="flex items-start gap-2.5 border border-slate-200 px-3 py-2.5">
+                <input
+                  type="radio"
+                  name="removal-task-mode"
+                  checked={taskMode === 'reassign'}
+                  onChange={() => setTaskMode('reassign')}
+                  className="mt-0.5 size-3.5 shrink-0 accent-teal-600"
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block text-[11px] font-bold text-slate-800">
+                    Let AI hand their tasks over
+                  </span>
+                  <span className="mt-0.5 block text-[11px] leading-relaxed text-slate-400">
+                    Gemini splits only {removing.name}&apos;s tasks across the remaining team by
+                    role and current workload. Teammates keep their own tasks.
+                  </span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2.5 border border-slate-200 px-3 py-2.5">
+                <input
+                  type="radio"
+                  name="removal-task-mode"
+                  checked={taskMode === 'delete'}
+                  onChange={() => setTaskMode('delete')}
+                  className="mt-0.5 size-3.5 shrink-0 accent-rose-600"
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block text-[11px] font-bold text-slate-800">
+                    Delete all of their tasks
+                  </span>
+                  <span className="mt-0.5 block text-[11px] leading-relaxed text-slate-400">
+                    The task{removalTasks.length === 1 ? '' : 's'} disappear from the board for
+                    everyone. This cannot be undone.
+                  </span>
+                </span>
+              </label>
+              {error && <p className="text-[11px] font-semibold text-rose-600">{error}</p>}
+            </div>
+          )}
+        </Modal>
+      )}
+
+      {profileMember && (
+        <MemberProfileModal member={profileMember} onClose={() => setProfileMember(null)} />
+      )}
+    </>
   )
 }
 
@@ -1666,78 +2190,180 @@ export function DataModal({
 }
 
 export function SettingsModal({ onClose }: { onClose: () => void }) {
-  const { state, currentUser, signOut, notify } = useStore()
+  const { state, currentUser, signOut, notify, updateProfile } = useStore()
+  const [displayName, setDisplayName] = useState(currentUser?.name ?? '')
+  const [bio, setBio] = useState(currentUser?.bio ?? '')
+  const [avatarFile, setAvatarFile] = useState<File | null>(null)
+  const [avatarPreview, setAvatarPreview] = useState(currentUser?.avatarUrl ?? '')
+  const [cropSrc, setCropSrc] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
   if (!currentUser) return null
-  const account = state.accounts.find((a) => a.memberId === currentUser.id)
+  const account = state.accounts.find((item) => item.memberId === currentUser.id)
   const rooms = state.rooms.filter((room) => room.memberIds.includes(currentUser.id))
+  const previewMember = { ...currentUser, avatarUrl: avatarPreview || undefined }
+
+  function choosePhoto(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    if (!file.type.startsWith('image/')) {
+      setError('Choose an image file for your profile photo.')
+      return
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      setError('That image is larger than 8 MB. Pick a smaller one.')
+      return
+    }
+    setError('')
+    if (cropSrc) URL.revokeObjectURL(cropSrc)
+    setCropSrc(URL.createObjectURL(file))
+  }
+
+  function applyCrop(file: File) {
+    if (avatarPreview.startsWith('blob:')) URL.revokeObjectURL(avatarPreview)
+    setAvatarFile(file)
+    setAvatarPreview(URL.createObjectURL(file))
+    if (cropSrc) URL.revokeObjectURL(cropSrc)
+    setCropSrc('')
+  }
+
+  async function handleSave(event: FormEvent) {
+    event.preventDefault()
+    if (busy) return
+    setError('')
+    setBusy(true)
+    const result = await updateProfile({ displayName, bio }, avatarFile)
+    setBusy(false)
+    if (!result.ok) {
+      setError(result.error ?? 'Could not update your profile.')
+      notify(result.error ?? 'Could not update your profile.')
+      return
+    }
+    onClose()
+  }
 
   return (
-    <Modal
-      title="Settings"
-      subtitle="Your G-Lab profile in this workspace."
-      onClose={onClose}
-      footer={
-        <>
-          <button type="button" onClick={onClose} className="secondary-btn">
-            Close
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              signOut()
-              onClose()
-            }}
-            className="primary-btn"
-          >
-            <LogOut size={14} />
-            Log out
-          </button>
-        </>
-      }
-    >
-      <div className="flex items-center gap-3 border border-slate-200 p-4">
-        <Avatar member={currentUser} size="xl" />
-        <div className="min-w-0">
-          <p className="truncate text-sm font-extrabold text-slate-900">{currentUser.name}</p>
-          <p className="truncate text-xs text-slate-400">{account?.email}</p>
-          <p className="mt-1 text-[11px] font-bold uppercase tracking-[.12em] text-teal-700">
-            {currentUser.role}
-          </p>
-        </div>
-      </div>
-
-      <dl className="mt-4 divide-y divide-slate-100 border border-slate-200">
-        <div className="flex items-center justify-between px-4 py-2.5">
-          <dt className="text-xs text-slate-400">Username</dt>
-          <dd className="text-[11px] font-semibold text-slate-700">{account?.username}</dd>
-        </div>
-        <div className="flex items-center justify-between px-4 py-2.5">
-          <dt className="text-xs text-slate-400">Active rooms</dt>
-          <dd className="text-[11px] font-semibold text-slate-700">{rooms.length}</dd>
-        </div>
-        <div className="flex items-center justify-between px-4 py-2.5">
-          <dt className="text-xs text-slate-400">Storage</dt>
-          <dd className="text-[11px] font-semibold text-slate-700">Project server</dd>
-        </div>
-      </dl>
-
-      <button
-        type="button"
-        onClick={async () => {
-          const ok = await copyText(JSON.stringify({ rooms: rooms.map((r) => r.code) }, null, 2))
-          notify(ok ? 'Room codes copied' : 'Could not copy room codes')
-        }}
-        className="secondary-btn mt-4 w-full"
+    <>
+      <Modal
+        title="Settings"
+        subtitle="Your G-Lab profile in this workspace."
+        onClose={onClose}
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => {
+                signOut()
+                onClose()
+              }}
+              className="mr-auto flex items-center gap-1.5 text-xs font-bold text-rose-600 transition hover:text-rose-700"
+            >
+              <LogOut size={13} />
+              Log out
+            </button>
+            <button type="button" onClick={onClose} className="secondary-btn">
+              Close
+            </button>
+            <button
+              type="submit"
+              form="profile-form"
+              disabled={busy || displayName.trim().length < 2}
+              className="primary-btn"
+            >
+              <Save size={14} />
+              {busy ? 'Saving…' : 'Save changes'}
+            </button>
+          </>
+        }
       >
-        <Copy size={13} />
-        Copy my room codes
-      </button>
+        <form id="profile-form" className="space-y-5" onSubmit={handleSave}>
+          <div className="flex flex-col items-center gap-3 border border-slate-200 bg-slate-50/70 px-4 py-5 sm:flex-row">
+            <div className="shrink-0">
+              <label
+                aria-label="Change profile photo"
+                title="Change profile photo"
+                className="group relative block cursor-pointer"
+              >
+                <Avatar member={previewMember} size="2xl" />
+                <span
+                  aria-hidden="true"
+                  className="profile-avatar pointer-events-none absolute inset-0 grid place-items-center bg-black/55 text-white opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
+                >
+                  <Camera size={20} />
+                </span>
+                <input type="file" accept="image/*" className="sr-only" onChange={choosePhoto} />
+              </label>
+            </div>
+            <div className="min-w-0 text-center sm:text-left">
+              <p className="truncate text-sm font-extrabold text-slate-900">{previewMember.name}</p>
+              <p className="truncate text-xs text-slate-400">{account?.email}</p>
+              <p className="mt-1 text-[11px] font-semibold text-slate-400">
+                @{account?.username} · {rooms.length} active room{rooms.length === 1 ? '' : 's'}
+              </p>
+              <p className="mt-1 text-[11px] text-slate-400">
+                Click your photo to change it.
+              </p>
+            </div>
+          </div>
 
-      <p className="mt-3 text-xs leading-relaxed text-slate-400">
-        Rooms, tasks and files are saved on the project server, so everyone in a room sees the
-        same board. Password recovery uses a one-time code shown in the server console.
-      </p>
-    </Modal>
+          <label className="field-label">
+            Display name
+            <input
+              className="field"
+              value={displayName}
+              onChange={(event) => setDisplayName(event.target.value)}
+              maxLength={40}
+              placeholder="How teammates see your name"
+            />
+            <span className="mt-1 block text-[11px] font-normal text-slate-400">
+              This is shown across G-Lab. Your username @{account?.username} stays the same for
+              sign-in.
+            </span>
+          </label>
+
+          <label className="field-label">
+            Bio
+            <textarea
+              className="field min-h-[96px] resize-y"
+              value={bio}
+              onChange={(event) => setBio(event.target.value)}
+              maxLength={160}
+              placeholder="A short note about your role, interests or what you are working on."
+            />
+            <span className="mt-1 block text-right text-[11px] font-normal text-slate-400">
+              {bio.length}/160
+            </span>
+          </label>
+
+          <dl className="divide-y divide-slate-100 border border-slate-200">
+            <div className="flex items-center justify-between px-4 py-2.5">
+              <dt className="text-xs text-slate-400">Username</dt>
+              <dd className="text-[11px] font-semibold text-slate-700">{account?.username}</dd>
+            </div>
+            <div className="flex items-center justify-between px-4 py-2.5">
+              <dt className="text-xs text-slate-400">Active rooms</dt>
+              <dd className="text-[11px] font-semibold text-slate-700">{rooms.length}</dd>
+            </div>
+          </dl>
+
+          {error && <p className="text-xs font-semibold text-rose-600">{error}</p>}
+        </form>
+      </Modal>
+
+      {cropSrc && (
+        <ImageCropModal
+          src={cropSrc}
+          title="Crop your profile photo"
+          onCancel={() => {
+            URL.revokeObjectURL(cropSrc)
+            setCropSrc('')
+          }}
+          onCrop={applyCrop}
+        />
+      )}
+    </>
   )
 }
 

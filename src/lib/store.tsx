@@ -12,6 +12,7 @@ import type {
   AppState,
   Category,
   Member,
+  PersonalTaskColor,
   Priority,
   Status,
 } from '../types'
@@ -32,6 +33,16 @@ interface SignUpInput {
 
 interface CreateRoomInput {
   title: string
+  description: string
+}
+
+interface ProfileInput {
+  displayName: string
+  bio: string
+}
+
+interface RoomProfileInput {
+  title?: string
   description: string
 }
 
@@ -81,9 +92,34 @@ interface StoreValue {
   requestReset: (identifier: string) => Promise<ResetResult>
   confirmReset: (identifier: string, code: string, password: string) => Promise<AuthResult>
   createRoom: (input: CreateRoomInput) => Promise<RoomResult>
+  updateProfile: (input: ProfileInput, avatarFile?: File | null) => Promise<MoveResult>
+  updateRoomProfile: (
+    roomId: string,
+    input: RoomProfileInput,
+    iconFile?: File | null,
+  ) => Promise<MoveResult>
+  addMyTask: (input: {
+    title: string
+    description: string
+    color: PersonalTaskColor
+    due?: string | null
+    attachment?: File | null
+  }) => Promise<MoveResult>
+  updateMyTask: (
+    taskId: string,
+    patch: { title?: string; due?: string | null; done?: boolean },
+  ) => Promise<MoveResult>
+  deleteMyTask: (taskId: string) => Promise<MoveResult>
   joinRoom: (code: string) => Promise<RoomResult>
   removeRoom: (roomId: string) => Promise<void>
+  removeMember: (
+    roomId: string,
+    memberId: string,
+    options: { taskAction: 'delete' | 'reassign' },
+  ) => Promise<MoveResult>
   addTask: (roomId: string, input: AddTaskInput) => Promise<MoveResult>
+  sendChatMessage: (roomId: string, body: string, attachmentId?: string | null) => Promise<MoveResult>
+  sendDirectMessage: (memberId: string, body: string, attachmentId?: string | null) => Promise<MoveResult>
   addTasks: (
     roomId: string,
     inputs: AddTaskInput[],
@@ -126,6 +162,11 @@ export function StoreProvider({
   const [toast, setToast] = useState('')
   const [onlineIds, setOnlineIds] = useState<string[]>([])
   const [undo, setUndo] = useState<UndoState | null>(null)
+  const presenceClientId = useRef(
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+  )
   const timer = useRef<number | undefined>(undefined)
   const undoTimer = useRef<number | undefined>(undefined)
   const stateRef = useRef(state)
@@ -184,7 +225,13 @@ export function StoreProvider({
     let stopped = false
 
     const connect = () => {
-      source = new EventSource('/api/events')
+      const clientId = presenceClientId.current
+      source = new EventSource(`/api/events?clientId=${encodeURIComponent(clientId)}`)
+
+      source.onopen = () => {
+        // Reconnects should restore presence without waiting for the next heartbeat.
+        void api.pingPresence(clientId)
+      }
 
       source.addEventListener('presence', (event) => {
         try {
@@ -234,9 +281,10 @@ export function StoreProvider({
       return undefined
     }
     let active = true
+    const clientId = presenceClientId.current
 
     const ping = async () => {
-      const online = await api.pingPresence()
+      const online = await api.pingPresence(clientId)
       if (active && online) setOnlineIds(online)
     }
 
@@ -247,12 +295,20 @@ export function StoreProvider({
       void ping()
       void refreshState()
     }
+    const onPageHide = () => api.leavePresence(clientId)
     document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('pagehide', onPageHide)
+    window.addEventListener('beforeunload', onPageHide)
+    window.addEventListener('pageshow', onVisible)
 
     return () => {
       active = false
       window.clearInterval(interval)
       document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('pagehide', onPageHide)
+      window.removeEventListener('beforeunload', onPageHide)
+      window.removeEventListener('pageshow', onVisible)
+      api.leavePresence(clientId)
     }
   }, [refreshState, state.sessionUserId])
 
@@ -319,6 +375,95 @@ export function StoreProvider({
     [settle],
   )
 
+  const updateProfile = useCallback(
+    async (input: ProfileInput, avatarFile?: File | null): Promise<MoveResult> => {
+      let avatarId: string | undefined
+      if (avatarFile) {
+        const upload = await api.upload(avatarFile, stateRef.current.sessionUserId)
+        if (!upload.ok || !upload.file) {
+          const message = upload.error ?? 'Could not upload that profile photo.'
+          notify(message)
+          return { ok: false, error: message }
+        }
+        avatarId = upload.file.id
+      }
+      const result = await api.updateProfile({ ...input, avatarId })
+      return settle(result, 'Could not update your profile.')
+    },
+    [notify, settle],
+  )
+
+  const updateRoomProfile = useCallback(
+    async (
+      roomId: string,
+      input: RoomProfileInput,
+      iconFile?: File | null,
+    ): Promise<MoveResult> => {
+      let iconId: string | undefined
+      if (iconFile) {
+        const upload = await api.upload(iconFile, stateRef.current.sessionUserId)
+        if (!upload.ok || !upload.file) {
+          const message = upload.error ?? 'Could not upload that group icon.'
+          notify(message)
+          return { ok: false, error: message }
+        }
+        iconId = upload.file.id
+      }
+      const result = await api.updateRoomProfile(roomId, { ...input, iconId })
+      return settle(result, 'Could not update the group details.')
+    },
+    [notify, settle],
+  )
+
+  const addMyTask = useCallback(
+    async (input: {
+      title: string
+      description: string
+      color: PersonalTaskColor
+      due?: string | null
+      attachment?: File | null
+    }): Promise<MoveResult> => {
+      let attachmentFileId: string | undefined
+      if (input.attachment) {
+        const upload = await api.upload(input.attachment, stateRef.current.sessionUserId)
+        if (!upload.ok || !upload.file) {
+          const message = upload.error ?? 'Could not upload the attachment.'
+          notify(message)
+          return { ok: false, error: message }
+        }
+        attachmentFileId = upload.file.id
+      }
+      const result = await api.addMyTask({
+        title: input.title,
+        description: input.description,
+        color: input.color,
+        due: input.due,
+        attachmentFileId,
+      })
+      return settle(result, 'Could not add the task.')
+    },
+    [notify, settle],
+  )
+
+  const updateMyTask = useCallback(
+    async (
+      taskId: string,
+      patch: { title?: string; due?: string | null; done?: boolean },
+    ): Promise<MoveResult> => {
+      const result = await api.updateMyTask(taskId, patch)
+      return settle(result, 'Could not update the task.')
+    },
+    [settle],
+  )
+
+  const deleteMyTask = useCallback(
+    async (taskId: string): Promise<MoveResult> => {
+      const result = await api.deleteMyTask(taskId)
+      return settle(result, 'Could not delete the task.')
+    },
+    [settle],
+  )
+
   const joinRoom = useCallback(
     async (code: string): Promise<RoomResult> => {
       const result = await api.joinRoom(code)
@@ -332,6 +477,18 @@ export function StoreProvider({
     async (roomId: string) => {
       const result = await api.removeRoom(roomId)
       settle(result, 'Could not leave the room.')
+    },
+    [settle],
+  )
+
+  const removeMember = useCallback(
+    async (
+      roomId: string,
+      memberId: string,
+      options: { taskAction: 'delete' | 'reassign' },
+    ): Promise<MoveResult> => {
+      const result = await api.removeMember(roomId, memberId, options)
+      return settle(result, 'Could not remove that member.')
     },
     [settle],
   )
@@ -362,6 +519,22 @@ export function StoreProvider({
       return settle(result, 'Could not add the task.')
     },
     [notify, settle],
+  )
+
+  const sendChatMessage = useCallback(
+    async (roomId: string, body: string, attachmentId?: string | null): Promise<MoveResult> => {
+      const result = await api.sendChatMessage(roomId, body, attachmentId)
+      return settle(result, 'Could not send the message.')
+    },
+    [settle],
+  )
+
+  const sendDirectMessage = useCallback(
+    async (memberId: string, body: string, attachmentId?: string | null): Promise<MoveResult> => {
+      const result = await api.sendDirectMessage(memberId, body, attachmentId)
+      return settle(result, 'Could not send the message.')
+    },
+    [settle],
   )
 
   const addTasks = useCallback(
@@ -576,9 +749,17 @@ export function StoreProvider({
     requestReset,
     confirmReset,
     createRoom,
+    updateProfile,
+    updateRoomProfile,
+    addMyTask,
+    updateMyTask,
+    deleteMyTask,
     joinRoom,
     removeRoom,
+    removeMember,
     addTask,
+    sendChatMessage,
+    sendDirectMessage,
     addTasks,
     updateTask,
     moveTask,

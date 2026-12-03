@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Folder,
   LayoutGrid,
+  ListChecks,
   LogOut,
   Settings,
 } from 'lucide-react'
@@ -11,7 +12,7 @@ import type { Member, Room } from '../types'
 import { progressTone, roomProgress } from '../lib/selectors'
 import { Avatar } from './ui'
 
-export type Page = 'hub' | 'workspace' | 'activity'
+export type Page = 'hub' | 'workspace' | 'activity' | 'tasks'
 
 export function Sidebar({
   page,
@@ -37,6 +38,7 @@ export function Sidebar({
   const hubRef = useRef<HTMLButtonElement>(null)
   const projectRef = useRef<HTMLButtonElement>(null)
   const activityRef = useRef<HTMLButtonElement>(null)
+  const tasksRef = useRef<HTMLButtonElement>(null)
   const [indicator, setIndicator] = useState({ top: 0, height: 0 })
 
   const updateIndicator = useCallback(() => {
@@ -45,15 +47,19 @@ export function Sidebar({
         ? hubRef.current
         : page === 'workspace'
           ? projectRef.current
-          : activityRef.current
+          : page === 'activity'
+            ? activityRef.current
+            : tasksRef.current
     if (!el) return
     setIndicator({ top: el.offsetTop, height: el.offsetHeight })
   }, [page])
 
-  // Keep the sliding highlight in sync while the dropdown animates open/closed.
+  // Measure after paint so the highlight always has a real position. Keeping
+  // opacity out of the transition prevents a one-frame flash when the target
+  // moves across the room list.
   useLayoutEffect(() => {
     updateIndicator()
-    const timers = [80, 200, 360].map((delay) => window.setTimeout(updateIndicator, delay))
+    const timers = [40, 120, 260, 380].map((delay) => window.setTimeout(updateIndicator, delay))
     window.addEventListener('resize', updateIndicator)
     return () => {
       timers.forEach(clearTimeout)
@@ -76,8 +82,8 @@ export function Sidebar({
       <nav ref={navRef} className="relative mt-3 flex-1 space-y-1 overflow-y-auto px-3 pb-4">
         <span
           aria-hidden="true"
-          className="nav-indicator pointer-events-none absolute left-3 right-3 transition-[top,height,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
-          style={{ top: indicator.top, height: indicator.height, opacity: indicator.height ? 1 : 0 }}
+          className="nav-indicator pointer-events-none absolute left-3 right-3 z-0 transition-[top,height] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+          style={{ top: indicator.top, height: indicator.height }}
         />
         <button
           ref={hubRef}
@@ -152,6 +158,16 @@ export function Sidebar({
           <BarChart3 size={16} />
           My activity
         </button>
+
+        <button
+          ref={tasksRef}
+          type="button"
+          onClick={() => onNavigate('tasks')}
+          className={`nav-item relative z-10 ${page === 'tasks' ? 'active' : ''}`}
+        >
+          <ListChecks size={16} />
+          My tasks
+        </button>
       </nav>
 
       <div className="px-3 pb-3">
@@ -166,8 +182,8 @@ export function Sidebar({
           <Avatar member={currentUser} size="lg" />
           <div className="min-w-0 flex-1">
             <p className="truncate text-[11px] font-bold text-slate-800">{currentUser.name}</p>
-            <p className="truncate text-[10px] font-bold uppercase tracking-[.12em] text-slate-400">
-              {currentUser.role}
+            <p className="truncate text-[10px] font-semibold text-slate-400">
+              @{currentUser.username ?? currentUser.id}
             </p>
           </div>
           <button
@@ -221,6 +237,14 @@ export function MobileNav({
       >
         <BarChart3 size={18} />
         Activity
+      </button>
+      <button
+        type="button"
+        onClick={() => onNavigate('tasks')}
+        className={`mobile-nav ${page === 'tasks' ? 'text-teal-600' : ''}`}
+      >
+        <ListChecks size={18} />
+        Tasks
       </button>
       <button
         type="button"

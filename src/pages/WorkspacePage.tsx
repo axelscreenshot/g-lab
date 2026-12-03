@@ -5,6 +5,8 @@ import {
   useState,
   type CSSProperties,
   type DragEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from 'react'
 import {
   Calendar,
@@ -56,6 +58,7 @@ import {
 } from '../lib/selectors'
 import { useStore } from '../lib/store'
 import { Avatar, ProgressBar } from '../components/ui'
+import { MemberProfileModal } from '../components/ProfileModal'
 import { TaskDetailModal } from '../modals'
 
 // Completion ring geometry in viewBox units. The dash uses real path units so
@@ -93,6 +96,7 @@ export function WorkspacePage({
   const [bulkStatus, setBulkStatus] = useState<Status>('progress')
   const [bulkBusy, setBulkBusy] = useState(false)
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false)
+  const [profileMember, setProfileMember] = useState<Member | null>(null)
   const appliedFocus = useRef<string | null>(null)
 
   // A notification can deep-link to one task without reopening it after a poll.
@@ -253,7 +257,7 @@ export function WorkspacePage({
           {isLeader && (
             <button type="button" onClick={onAiSplit} className="primary-btn">
               <Sparkles size={14} />
-              AI Split Tasks
+              Split a task
               <span className="bg-teal-500/40 px-1.5 py-0.5 text-[10px] font-bold tracking-[.1em]">
                 BETA
               </span>
@@ -387,7 +391,14 @@ export function WorkspacePage({
                     : 'bg-amber-500'
               return (
                 <div key={row.member.id} className="flex items-center gap-3">
-                  <Avatar member={row.member} size="md" />
+                  <button
+                    type="button"
+                    onClick={() => setProfileMember(row.member)}
+                    aria-label={`View ${row.member.name}'s profile`}
+                    className="shrink-0 transition hover:opacity-75"
+                  >
+                    <Avatar member={row.member} size="md" />
+                  </button>
                   <span className="w-14 shrink-0 truncate text-[11px] font-semibold text-slate-600">
                     {row.member.name}
                   </span>
@@ -503,7 +514,14 @@ export function WorkspacePage({
                 {contrib.rows.map((row, index) => (
                   <div key={row.member.id} className="flex items-center gap-2">
                     <span className="w-3 text-[11px] tabular-nums text-slate-400">{index + 1}</span>
-                    <Avatar member={row.member} size="sm" />
+                    <button
+                      type="button"
+                      onClick={() => setProfileMember(row.member)}
+                      aria-label={`View ${row.member.name}'s profile`}
+                      className="shrink-0 transition hover:opacity-75"
+                    >
+                      <Avatar member={row.member} size="sm" />
+                    </button>
                     <span className="flex-1 truncate text-xs font-semibold text-slate-600">
                       {row.member.name}
                     </span>
@@ -529,7 +547,8 @@ export function WorkspacePage({
           <div>
             <h3 className="text-sm font-extrabold tracking-tight text-slate-900">Task Board</h3>
             <p className="mt-0.5 text-[11px] text-slate-400">
-              Drag a card onto a status tab, or use the arrows on the card.
+              Drag a card onto a status tab, or use the arrows on the card. Ctrl-click a card
+              (Cmd-click on Mac, long-press on a phone) to select several and move them together.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -769,6 +788,9 @@ export function WorkspacePage({
           onClose={() => setDetailId(null)}
         />
       )}
+      {profileMember && (
+        <MemberProfileModal member={profileMember} onClose={() => setProfileMember(null)} />
+      )}
 
       {confirmBulkDelete && (
         <ConfirmDialog
@@ -817,7 +839,7 @@ function TaskCard({
   onOpen: () => void
 }) {
   const done = task.status === 'done'
-  const inProgress = task.status === 'progress'
+  const todo = task.status === 'todo'
   const approval = task.status === 'approval'
   // The permission matrix only lets the leader or an assignee change the status.
   const canWorkOn = isLeader || Boolean(viewerId && task.assignees.includes(viewerId))
@@ -828,9 +850,70 @@ function TaskCard({
   const first = assignees[0]
   const tone = dueTone(task.due, done)
 
+  // Selection without a per-card checkbox: ctrl/cmd-click on desktop, long press
+  // on touch, so a card stays a single click target for its details.
+  const pressTimer = useRef<number | null>(null)
+  const pressFired = useRef(false)
+  const [pressing, setPressing] = useState(false)
+
+  function cancelLongPress() {
+    if (pressTimer.current !== null) {
+      window.clearTimeout(pressTimer.current)
+      pressTimer.current = null
+    }
+  }
+
+  function handlePointerDown(event: ReactPointerEvent<HTMLElement>) {
+    if (!onToggleSelect || event.pointerType === 'mouse') return
+    pressFired.current = false
+    cancelLongPress()
+    // Suppresses text selection and the iOS callout while the finger is down.
+    setPressing(true)
+    pressTimer.current = window.setTimeout(() => {
+      pressTimer.current = null
+      pressFired.current = true
+      window.getSelection()?.removeAllRanges()
+      navigator.vibrate?.(15)
+      onToggleSelect()
+    }, 450)
+  }
+
+  function endPress() {
+    cancelLongPress()
+    setPressing(false)
+  }
+
+  // A background refresh can remove the card mid-hold; do not fire on a dead card.
+  useEffect(() => cancelLongPress, [])
+
+  function handlePointerMove(event: ReactPointerEvent<HTMLElement>) {
+    if (pressTimer.current === null) return
+    if (Math.abs(event.movementX) + Math.abs(event.movementY) > 6) cancelLongPress()
+  }
+
+  function handleClick(event: ReactMouseEvent<HTMLElement>) {
+    if (pressFired.current) {
+      pressFired.current = false
+      return
+    }
+    if ((event.ctrlKey || event.metaKey) && onToggleSelect) {
+      onToggleSelect()
+      return
+    }
+    onOpen()
+  }
+
   return (
     <article
-      onClick={onOpen}
+      onClick={handleClick}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={endPress}
+      onPointerCancel={endPress}
+      onPointerLeave={endPress}
+      onContextMenu={(event) => {
+        if (pressing || pressFired.current) event.preventDefault()
+      }}
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget) return
         if (event.key === 'Enter' || event.key === ' ') {
@@ -845,20 +928,12 @@ function TaskCard({
       aria-label={`Open details for ${task.title}`}
       className={`group flex h-full min-h-[150px] cursor-pointer flex-col border bg-white p-4 shadow-sm transition hover:border-teal-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-300 sm:min-h-[176px] ${
         selected ? 'border-teal-400 ring-1 ring-teal-200' : 'border-slate-200'
-      } ${dragging ? 'opacity-50' : ''}`}
+      } ${dragging ? 'opacity-50' : ''} ${
+        pressing ? 'select-none [-webkit-touch-callout:none]' : ''
+      }`}
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
-          {onToggleSelect && (
-            <input
-              type="checkbox"
-              checked={selected}
-              onClick={(event) => event.stopPropagation()}
-              onChange={onToggleSelect}
-              aria-label={`Select ${task.title}`}
-              className="size-4 shrink-0 accent-teal-600"
-            />
-          )}
           <span className="bg-slate-100 px-1.5 py-0.5 text-xs font-bold tracking-[.08em] text-slate-500">
             {task.category}
           </span>
@@ -870,34 +945,28 @@ function TaskCard({
       </div>
 
       <div className="mt-2 flex items-start gap-2">
-        <span
-          role="img"
-          aria-label={
-            done ? 'Done' : approval ? 'Waiting for approval' : inProgress ? 'Work in progress' : 'To-do'
-          }
-          title={
-            done ? 'Done' : approval ? 'Waiting for approval' : inProgress ? 'Work in progress' : 'To-do'
-          }
-          className={`mt-0.5 grid size-4 shrink-0 place-items-center border ${
-            done
-              ? 'border-emerald-500 bg-emerald-500 text-white'
-              : approval
-                ? 'border-sky-400 bg-sky-50 text-sky-600'
-                : inProgress
-                  ? 'border-amber-400 bg-amber-50 text-amber-500'
-                  : 'border-slate-300 text-transparent'
-          }`}
-        >
-          {done ? (
-            <Check size={10} />
-          ) : approval ? (
-            <Clock size={10} />
-          ) : inProgress ? (
-            <RefreshCw size={10} className="animate-spin [animation-duration:3s]" />
-          ) : (
-            <Check size={10} />
-          )}
-        </span>
+        {!todo && (
+          <span
+            role="img"
+            aria-label={done ? 'Done' : approval ? 'Waiting for approval' : 'Work in progress'}
+            title={done ? 'Done' : approval ? 'Waiting for approval' : 'Work in progress'}
+            className={`mt-0.5 grid size-4 shrink-0 place-items-center border ${
+              done
+                ? 'border-emerald-500 bg-emerald-500 text-white'
+                : approval
+                  ? 'border-sky-400 bg-sky-50 text-sky-600'
+                  : 'border-amber-400 bg-amber-50 text-amber-500'
+            }`}
+          >
+            {done ? (
+              <Check size={10} />
+            ) : approval ? (
+              <Clock size={10} />
+            ) : (
+              <RefreshCw size={10} className="animate-spin [animation-duration:3s]" />
+            )}
+          </span>
+        )}
         <h4
           className={`text-[13px] font-semibold leading-snug ${
             done ? 'text-slate-400 line-through' : 'text-slate-800'
@@ -938,6 +1007,7 @@ function TaskCard({
               href={task.attachment.url}
               target="_blank"
               rel="noreferrer"
+              onClick={(event) => event.stopPropagation()}
               className="flex items-center gap-1.5 px-2 py-2 text-xs text-slate-500 hover:text-teal-700"
             >
               <Paperclip size={11} />

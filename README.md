@@ -1,6 +1,12 @@
 # g-lab
 A Smart Web Workspace for Collaborative Projects
 
+## Arsitektur Sistem
+
+Diagram berikut merangkum komponen yang digunakan oleh Prototype G-Lab, termasuk pilihan penyimpanan lokal dan produksi:
+
+![Diagram arsitektur Prototype G-Lab](./architecture.svg)
+
 ## Deploying to Vercel
 
 The Vercel deployment uses the Bun server entrypoint, Neon PostgreSQL, and a

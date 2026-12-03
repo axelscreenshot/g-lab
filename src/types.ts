@@ -1,5 +1,7 @@
 export type Tone = 'teal' | 'emerald' | 'amber' | 'sky' | 'rose'
 
+export type PersonalTaskColor = 'teal' | 'sky' | 'emerald' | 'amber' | 'rose' | 'violet'
+
 export type Category = 'DOCS' | 'CODE' | 'DESIGN' | 'SLIDES' | 'OTHER'
 
 export type Priority = 'high' | 'med' | 'low'
@@ -14,6 +16,10 @@ export interface Member {
   initials: string
   color: string
   role: string
+  /** Public handle. Kept separate from the editable display name. */
+  username?: string
+  bio?: string
+  avatarUrl?: string
 }
 
 /** Public account fields — password hashes never leave the server. */
@@ -96,6 +102,28 @@ export interface Task {
   comments?: TaskComment[]
 }
 
+/** A private to-do item that only its owner can see. */
+export interface PersonalTask {
+  id: string
+  title: string
+  description?: string
+  color: PersonalTaskColor
+  attachment?: TaskAttachment
+  /** Deadline date (YYYY-MM-DD). Null keeps the task in the backlog. */
+  due: string | null
+  done: boolean
+  createdAt: string
+}
+
+export interface ChatMessage {
+  id: string
+  memberId: string
+  body: string
+  at: string
+  recipientId?: string
+  attachment?: TaskAttachment
+}
+
 /** A proposed task returned by the server-side Gemini planner. */
 export interface AiTaskProposal {
   title: string
@@ -111,12 +139,14 @@ export interface Room {
   id: string
   title: string
   description: string
+  icon?: TaskAttachment
   code: string
   tone: Tone
   deadline: string
   ownerId: string
   memberIds: string[]
   tasks: Task[]
+  messages?: ChatMessage[]
   createdAt: string
 }
 
@@ -137,6 +167,8 @@ export interface AppState {
   rooms: Room[]
   logs: LogEntry[]
   notifications: Notification[]
+  directMessages?: ChatMessage[]
+  myTasks?: PersonalTask[]
   sessionUserId: string | null
 }
 

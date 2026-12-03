@@ -9,7 +9,9 @@ import { AuthPage } from './pages/AuthPage'
 import { HubPage } from './pages/HubPage'
 import { WorkspacePage } from './pages/WorkspacePage'
 import { ActivityPage } from './pages/ActivityPage'
+import { MyTasksPage } from './pages/MyTasksPage'
 import { ConfirmDialog, NotificationsModal } from './notifications'
+import { ChatDock } from './components/ChatDock'
 import {
   AddTaskModal,
   AiSplitModal,
@@ -168,6 +170,10 @@ export default function App() {
             {page === 'activity' && (
               <ActivityPage state={state} currentUser={currentUser} onOpenRoom={openRoom} />
             )}
+
+            {page === 'tasks' && (
+              <MyTasksPage state={state} currentUser={currentUser} onOpenRoom={openRoom} />
+            )}
           </main>
         </div>
 
@@ -177,6 +183,8 @@ export default function App() {
           onNavigate={navigate}
           onOpenSettings={() => setModal('settings')}
         />
+
+        {modal !== 'settings' && <ChatDock rooms={rooms} />}
       </div>
 
       {modal === 'create' && (

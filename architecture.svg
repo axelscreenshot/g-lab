@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="820" viewBox="0 0 1240 820" role="img" aria-labelledby="title description">
+  <title id="title">Arsitektur sistem Prototype G-Lab</title>
+  <desc id="description">Diagram alur aplikasi kolaborasi G-Lab dari browser ke antarmuka React, API Bun, database, Gemini, dan penyimpanan file.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L10,5 L0,10 z" fill="#334155"/>
+    </marker>
+    <marker id="arrow-reverse" markerWidth="10" markerHeight="10" refX="2" refY="5" orient="auto" markerUnits="strokeWidth">
+      <path d="M10,0 L0,5 L10,10 z" fill="#334155"/>
+    </marker>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #172033; }
+      .title { font-size: 27px; font-weight: 700; }
+      .subtitle { font-size: 14px; fill: #526174; }
+      .box { fill: #fff; stroke: #334155; stroke-width: 1.6; rx: 8; }
+      .primary { fill: #eff6ff; stroke: #2563eb; }
+      .backend { fill: #f0fdfa; stroke: #0f766e; }
+      .data { fill: #f8fafc; stroke: #64748b; }
+      .ai { fill: #faf5ff; stroke: #7e22ce; }
+      .storage { fill: #fff7ed; stroke: #c2410c; }
+      .local { fill: #f8fafc; stroke: #94a3b8; stroke-dasharray: 6 4; }
+      .heading { font-size: 17px; font-weight: 700; }
+      .body { font-size: 13px; }
+      .small { font-size: 11px; fill: #526174; }
+      .line { fill: none; stroke: #334155; stroke-width: 1.8; marker-end: url(#arrow); }
+      .twoway { fill: none; stroke: #334155; stroke-width: 1.8; marker-start: url(#arrow-reverse); marker-end: url(#arrow); }
+      .dashed { fill: none; stroke: #64748b; stroke-width: 1.6; stroke-dasharray: 6 5; marker-end: url(#arrow); }
+      .label { font-size: 11px; fill: #475569; }
+    </style>
+  </defs>
+
+  <rect width="1240" height="820" fill="#f8fafc"/>
+  <text x="54" y="52" class="title">Arsitektur Sistem Prototype G-Lab</text>
+  <text x="54" y="78" class="subtitle">Alur pengguna, aplikasi, layanan backend, dan penyimpanan data</text>
+
+  <rect x="54" y="144" width="228" height="132" class="box"/>
+  <text x="168" y="178" text-anchor="middle" class="heading">Anggota Tim</text>
+  <text x="168" y="202" text-anchor="middle" class="body">Browser desktop / mobile</text>
+  <text x="76" y="234" class="body">• Membuat atau bergabung ke room</text>
+  <text x="76" y="255" class="body">• Mengelola tugas dan kolaborasi</text>
+
+  <rect x="356" y="126" width="306" height="168" class="box primary"/>
+  <text x="509" y="161" text-anchor="middle" class="heading">Web Interface</text>
+  <text x="509" y="184" text-anchor="middle" class="body">React 19 + TypeScript</text>
+  <text x="378" y="219" class="body">• Hub, workspace, board, dan aktivitas</text>
+  <text x="378" y="241" class="body">• Login, anggota, komentar, notifikasi</text>
+  <text x="378" y="263" class="body">• Panggilan API same-origin (/api)</text>
+
+  <rect x="748" y="112" width="438" height="198" class="box backend"/>
+  <text x="967" y="148" text-anchor="middle" class="heading">Backend API (Bun)</text>
+  <text x="967" y="171" text-anchor="middle" class="body">server/index.ts — berjalan lokal atau di Vercel</text>
+  <text x="774" y="209" class="body">• Autentikasi sesi dan pemeriksaan izin</text>
+  <text x="774" y="232" class="body">• Room, tugas, komentar, submission, notifikasi</text>
+  <text x="774" y="255" class="body">• REST API + pembaruan langsung via SSE</text>
+  <text x="774" y="278" class="small">Cookie sesi same-origin; polling berkala sebagai pemulihan</text>
+
+  <path d="M282 210 H356" class="line"/>
+  <path d="M662 210 H748" class="twoway"/>
+  <text x="705" y="198" text-anchor="middle" class="label">HTTPS / JSON</text>
+  <text x="705" y="231" text-anchor="middle" class="label">SSE</text>
+
+  <rect x="356" y="386" width="306" height="142" class="box primary"/>
+  <text x="509" y="421" text-anchor="middle" class="heading">Fitur di Browser</text>
+  <text x="378" y="455" class="body">• Rekap room dan salin ke clipboard</text>
+  <text x="378" y="478" class="body">• Ekspor / impor backup JSON dan CSV</text>
+  <text x="378" y="501" class="small">Rekap dan ekspor dibuat di sisi frontend</text>
+  <path d="M509 294 V386" class="line"/>
+  <text x="519" y="347" class="label">aksi pengguna</text>
+
+  <rect x="748" y="386" width="438" height="142" class="box data"/>
+  <text x="967" y="421" text-anchor="middle" class="heading">Database Aplikasi</text>
+  <text x="967" y="450" text-anchor="middle" class="body">Produksi: Neon PostgreSQL</text>
+  <text x="967" y="474" text-anchor="middle" class="body">Pengembangan lokal: SQLite</text>
+  <text x="967" y="502" text-anchor="middle" class="small">Akun, sesi, room, anggota, tugas, file, komentar, log</text>
+  <path d="M967 310 V386" class="twoway"/>
+  <text x="980" y="351" class="label">baca / tulis data</text>
+
+  <rect x="54" y="596" width="352" height="150" class="box ai"/>
+  <text x="230" y="632" text-anchor="middle" class="heading">Layanan AI — Gemini API</text>
+  <text x="78" y="668" class="body">• Menerima konteks proyek, deadline,</text>
+  <text x="92" y="689" class="body">anggota, tugas yang sudah ada, dan catatan</text>
+  <text x="78" y="714" class="body">• Mengusulkan tugas, kategori, prioritas,</text>
+  <text x="92" y="735" class="body">estimasi poin, penanggung jawab, dan tanggal</text>
+  <path d="M748 241 H704 V552 H230 V596" class="twoway"/>
+  <text x="492" y="543" text-anchor="middle" class="label">permintaan pemecahan tugas / hasil usulan</text>
+
+  <rect x="476" y="596" width="352" height="150" class="box storage"/>
+  <text x="652" y="632" text-anchor="middle" class="heading">Penyimpanan Berkas</text>
+  <text x="500" y="668" class="body">Produksi: Vercel Blob privat</text>
+  <text x="500" y="691" class="body">Lokal: folder uploads di server</text>
+  <text x="500" y="722" class="small">Lampiran tugas dan hasil pekerjaan anggota</text>
+  <path d="M1186 278 H1204 V570 H652 V596" class="twoway"/>
+  <text x="750" y="543" text-anchor="middle" class="label">unggah / akses berkas</text>
+  <path d="M662 260 H690 V566 H652 V596" class="dashed"/>
+  <text x="706" y="559" class="label">unggah langsung (produksi)</text>
+
+  <rect x="898" y="596" width="288" height="150" class="box local"/>
+  <text x="1042" y="632" text-anchor="middle" class="heading">Hosting Aplikasi</text>
+  <text x="920" y="669" class="body">Vercel + server Bun</text>
+  <text x="920" y="692" class="body">Frontend dibangun dengan Vite</text>
+  <text x="920" y="722" class="small">DATABASE_URL dan layanan eksternal via env</text>
+</svg>

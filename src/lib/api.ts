@@ -1,4 +1,4 @@
-import type { ApiResponse, Category, Priority } from '../types'
+import type { ApiResponse, Category, PersonalTaskColor, Priority } from '../types'
 import { upload } from '@vercel/blob/client'
 
 export interface TaskDraft {
@@ -88,17 +88,78 @@ export const api = {
   createRoom: (input: { title: string; description: string }) =>
     request('/api/rooms', jsonRequest('POST', input)),
 
+  updateProfile: (input: { displayName: string; bio: string; avatarId?: string }) =>
+    request('/api/profile', jsonRequest('PATCH', input)),
+
+  addMyTask: (input: {
+    title: string
+    description?: string
+    color: PersonalTaskColor
+    due?: string | null
+    attachmentFileId?: string
+  }) =>
+    request('/api/my-tasks', jsonRequest('POST', input)),
+
+  updateMyTask: (
+    taskId: string,
+    patch: { title?: string; due?: string | null; done?: boolean },
+  ) =>
+    request(
+      `/api/my-tasks/${encodeURIComponent(taskId)}`,
+      jsonRequest('PATCH', patch),
+    ),
+
+  deleteMyTask: (taskId: string) =>
+    request(`/api/my-tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' }),
+
+  updateRoomProfile: (
+    roomId: string,
+    input: { title?: string; description?: string; iconId?: string },
+  ) =>
+    request(
+      `/api/rooms/${encodeURIComponent(roomId)}/profile`,
+      jsonRequest('PATCH', input),
+    ),
+
   joinRoom: (code: string) => request('/api/rooms/join', jsonRequest('POST', { code })),
 
   removeRoom: (roomId: string) =>
     request(`/api/rooms/${encodeURIComponent(roomId)}`, { method: 'DELETE' }),
 
+  removeMember: (
+    roomId: string,
+    memberId: string,
+    options: { taskAction: 'delete' | 'reassign' },
+  ) =>
+    request(
+      `/api/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(memberId)}`,
+      jsonRequest('DELETE', options),
+    ),
+
   addTask: (roomId: string, draft: TaskDraft) =>
     request(`/api/rooms/${encodeURIComponent(roomId)}/tasks`, jsonRequest('POST', draft)),
+
+  sendChatMessage: (roomId: string, body: string, attachmentId?: string | null) =>
+    request(
+      `/api/rooms/${encodeURIComponent(roomId)}/messages`,
+      jsonRequest('POST', { body, attachmentId }),
+    ),
+
+  sendDirectMessage: (memberId: string, body: string, attachmentId?: string | null) =>
+    request(
+      `/api/dms/${encodeURIComponent(memberId)}/messages`,
+      jsonRequest('POST', { body, attachmentId }),
+    ),
 
   splitTasks: (roomId: string, input: { notes: string; count: number }) =>
     request(
       `/api/rooms/${encodeURIComponent(roomId)}/ai/split`,
+      jsonRequest('POST', input),
+    ),
+
+  splitTask: (taskId: string, input: { count: number }) =>
+    request(
+      `/api/tasks/${encodeURIComponent(taskId)}/ai/split`,
       jsonRequest('POST', input),
     ),
 
@@ -164,13 +225,13 @@ export const api = {
   markNotificationsRead: (ids?: string[]) =>
     request('/api/notifications/read', jsonRequest('POST', { ids })),
 
-  pingPresence: async (): Promise<string[] | null> => {
+  pingPresence: async (clientId: string): Promise<string[] | null> => {
     try {
       const response = await fetch('/api/presence', {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'content-type': 'application/json' },
-        body: '{}',
+        body: JSON.stringify({ clientId }),
       })
       if (!response.ok) return null
       const data = (await response.json()) as { online?: unknown }
@@ -180,6 +241,24 @@ export const api = {
     } catch {
       return null
     }
+  },
+
+  leavePresence: (clientId: string) => {
+    const payload = JSON.stringify({ clientId })
+    if (navigator.sendBeacon) {
+      const sent = navigator.sendBeacon(
+        '/api/presence/leave',
+        new Blob([payload], { type: 'text/plain;charset=UTF-8' }),
+      )
+      if (sent) return
+    }
+    void fetch('/api/presence/leave', {
+      method: 'POST',
+      credentials: 'same-origin',
+      keepalive: true,
+      headers: { 'content-type': 'application/json' },
+      body: payload,
+    })
   },
 
   upload: async (file: File, ownerId: string | null) => {

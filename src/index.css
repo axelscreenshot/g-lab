@@ -9,6 +9,23 @@
     border-radius: 0 !important;
   }
 
+  /* G-Lab is sharp-cornered by default; these three are deliberately round. */
+  .profile-avatar,
+  .chat-fab,
+  .chat-status-dot {
+    border-radius: 50% !important;
+  }
+
+  /* Group photos keep soft corners with a light bevel so they sit calmly
+     inside the otherwise sharp card layout. */
+  .group-photo {
+    border-radius: 10px !important;
+    box-shadow:
+      inset 0 1px 0 #ffffffb3,
+      inset 0 0 0 1px #0f172a12,
+      inset 0 -6px 12px -8px #0f172a3d;
+  }
+
   html,
   body,
   #root {
@@ -123,7 +140,6 @@
   }
 
   .nav-item:hover {
-    background-color: #ffffffb3;
     color: #0f172a;
   }
 
@@ -241,11 +257,6 @@
   .deadline.neutral {
     background-color: #f8fafc;
     color: #94a3b8;
-  }
-
-  .profile-avatar {
-    clip-path: circle(50%);
-    border-radius: 50% !important;
   }
 
 }

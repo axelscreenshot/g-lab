@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react'
-import { X } from 'lucide-react'
-import type { Member } from '../types'
+import { Hash, X } from 'lucide-react'
+import type { Member, Room } from '../types'
 
 const AVATAR_SIZES = {
   xs: 'size-5 text-[10px]',
@@ -8,9 +8,38 @@ const AVATAR_SIZES = {
   md: 'size-7 text-xs',
   lg: 'size-9 text-[11px]',
   xl: 'size-11 text-xs',
+  '2xl': 'size-20 text-lg',
 } as const
 
 export type AvatarSize = keyof typeof AVATAR_SIZES
+
+const ROOM_ICON_SIZES = {
+  sm: 'size-8',
+  md: 'size-10',
+  xl: 'size-20',
+} as const
+
+const ROOM_ICON_GLYPHS = { sm: 15, md: 18, xl: 28 } as const
+
+export function RoomIcon({
+  room,
+  size = 'md',
+}: {
+  room: Room
+  size?: keyof typeof ROOM_ICON_SIZES
+}) {
+  return (
+    <div
+      className={`profile-avatar grid shrink-0 place-items-center overflow-hidden bg-teal-50 text-teal-600 ${ROOM_ICON_SIZES[size]}`}
+    >
+      {room.icon ? (
+        <img src={room.icon.url} alt={`${room.title} group icon`} className="size-full object-cover" />
+      ) : (
+        <Hash size={ROOM_ICON_GLYPHS[size]} />
+      )}
+    </div>
+  )
+}
 
 export function Avatar({
   member,
@@ -28,7 +57,15 @@ export function Avatar({
         AVATAR_SIZES[size]
       } ${ring ? 'ring-2 ring-white' : ''}`}
     >
-      {member.initials}
+      {member.avatarUrl ? (
+        <img
+          src={member.avatarUrl}
+          alt={`${member.name}'s profile photo`}
+          className="size-full object-cover"
+        />
+      ) : (
+        member.initials
+      )}
     </div>
   )
 }

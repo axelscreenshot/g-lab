@@ -77,6 +77,14 @@ export interface PlannedTaskContext {
   assignees: string[]
 }
 
+export interface SplitSourceTask {
+  title: string
+  description: string
+  category: string
+  priority: string
+  points: number
+}
+
 export interface TaskPlanInput {
   roomTitle: string
   roomDescription: string
@@ -87,6 +95,8 @@ export interface TaskPlanInput {
   existingTasks: PlannedTaskContext[]
   notes: string
   count: number
+  /** Set when the plan must break one existing task into smaller steps. */
+  sourceTask?: SplitSourceTask
 }
 
 export class GeminiPlanError extends Error {
@@ -146,11 +156,26 @@ function buildPrompt(input: TaskPlanInput): string {
           .join('\n')
       : '- None yet.'
 
+  const sourceLines = input.sourceTask
+    ? [
+        '',
+        'Existing task to split into smaller steps:',
+        `- ${input.sourceTask.title} [${input.sourceTask.category}; ${input.sourceTask.priority} priority; ${input.sourceTask.points} points]`,
+        input.sourceTask.description
+          ? `  Description: ${input.sourceTask.description}`
+          : '  Description: none provided.',
+        '',
+      ]
+    : []
+
   return [
     'You are an experienced project planner for a small student team.',
-    `Create ${input.count} specific, actionable tasks for the project below.`,
+    input.sourceTask
+      ? `Split the existing task below into ${input.count} smaller, actionable tasks that together complete it.`
+      : `Create ${input.count} specific, actionable tasks for the project below.`,
     'Split the work into clear deliverables. Assign one member to independent work and multiple members only when collaboration is genuinely needed.',
     'Do not duplicate any existing task. Avoid vague tasks such as "Work on project" or "Help team".',
+    ...sourceLines,
     '',
     `Project title: ${input.roomTitle}`,
     `Project description: ${input.roomDescription || 'No description provided.'}`,
@@ -175,6 +200,12 @@ function buildPrompt(input: TaskPlanInput): string {
     '- Spread the work fairly across members based on the task, role and current workload.',
     '- assigneeIds must be an array of exact ids from the team list. Use multiple ids when the task requires shared work; do not assign everyone by default. Return an empty array only if no member fits.',
     '- Due dates must use YYYY-MM-DD and stay between today and the project deadline.',
+    ...(input.sourceTask
+      ? [
+          '- Every returned task must be a distinct smaller step of the task above.',
+          '- Never return the original task title as one of the new tasks.',
+        ]
+      : []),
     '- Return only valid JSON matching the requested schema.',
   ].join('\n')
 }
@@ -245,9 +276,10 @@ export function normalizeTasks(
   return tasks
 }
 
-export async function generateTaskPlan(
-  input: TaskPlanInput,
-): Promise<{ model: string; tasks: AiTaskProposal[] }> {
+async function requestJson(
+  prompt: string,
+  schema: Record<string, unknown>,
+): Promise<{ model: string; data: unknown }> {
   const apiKey = process.env.GEMINI_API_KEY?.trim()
   if (!apiKey) {
     throw new GeminiPlanError(
@@ -266,11 +298,11 @@ export async function generateTaskPlan(
   try {
     const response = await ai.models.generateContent({
       model,
-      contents: buildPrompt(input),
+      contents: prompt,
       config: {
         temperature: 0.4,
         responseMimeType: 'application/json',
-        responseJsonSchema: RESPONSE_SCHEMA,
+        responseJsonSchema: schema,
         abortSignal: AbortSignal.timeout(REQUEST_TIMEOUT_MS + 5_000),
       },
     })
@@ -308,14 +340,18 @@ export async function generateTaskPlan(
     throw new GeminiPlanError('Gemini returned an empty response. Try again.', 502)
   }
 
-  let parsed: unknown
   try {
-    parsed = JSON.parse(responseText)
+    return { model, data: JSON.parse(responseText) as unknown }
   } catch {
     throw new GeminiPlanError('Gemini returned an unreadable response. Try again.', 502)
   }
+}
 
-  const tasks = normalizeTasks((parsed as { tasks?: unknown })?.tasks, input)
+export async function generateTaskPlan(
+  input: TaskPlanInput,
+): Promise<{ model: string; tasks: AiTaskProposal[] }> {
+  const { model, data } = await requestJson(buildPrompt(input), RESPONSE_SCHEMA)
+  const tasks = normalizeTasks((data as { tasks?: unknown })?.tasks, input)
   if (tasks.length === 0) {
     throw new GeminiPlanError(
       'Gemini did not return usable tasks. Try adding a little more project context.',
@@ -324,4 +360,165 @@ export async function generateTaskPlan(
   }
 
   return { model, tasks }
+}
+
+/* ------------------------------------------------- removed member handover */
+
+export interface ReassignmentMember {
+  id: string
+  name: string
+  role: string
+  /** Points already assigned to this member in the room. */
+  workload: number
+}
+
+export interface ReassignmentTask {
+  id: string
+  title: string
+  description: string
+  category: string
+  priority: string
+  points: number
+}
+
+export interface ReassignmentInput {
+  roomTitle: string
+  roomDescription: string
+  deadline: string
+  members: ReassignmentMember[]
+  tasks: ReassignmentTask[]
+}
+
+export interface TaskAssignment {
+  taskId: string
+  assigneeIds: string[]
+}
+
+const ASSIGNMENT_SCHEMA = {
+  type: 'object',
+  properties: {
+    assignments: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          taskId: {
+            type: 'string',
+            description: 'Exact task id from the prompt.',
+          },
+          assigneeIds: {
+            type: 'array',
+            items: {
+              type: 'string',
+              description: 'An exact remaining member id from the prompt.',
+            },
+            description:
+              'The member or members who take this task. Prefer one member unless the task needs collaboration.',
+          },
+        },
+        required: ['taskId', 'assigneeIds'],
+      },
+    },
+  },
+  required: ['assignments'],
+}
+
+function buildReassignmentPrompt(input: ReassignmentInput): string {
+  const memberLines = input.members
+    .map(
+      (member) =>
+        `- id ${member.id}: ${member.name} (${member.role}); ${member.workload} points already assigned`,
+    )
+    .join('\n')
+  const taskLines = input.tasks
+    .map(
+      (task) =>
+        `- id ${task.id}: ${task.title} [${task.category}; ${task.priority} priority; ${task.points} points] ${task.description ? `— ${task.description}` : ''}`,
+    )
+    .join('\n')
+
+  return [
+    'You are an experienced project planner for a small student team.',
+    'One member left the project. Reassign only that member\'s tasks to the remaining team members.',
+    '',
+    `Project title: ${input.roomTitle}`,
+    `Project description: ${input.roomDescription || 'No description provided.'}`,
+    `Project deadline: ${input.deadline}`,
+    '',
+    'Remaining team members (use these exact ids in assigneeIds):',
+    memberLines || '- No members left.',
+    '',
+    'Tasks that need a new owner (use these exact ids in taskId):',
+    taskLines,
+    '',
+    'Rules:',
+    '- Return one assignment for every task listed above and never leave a task unassigned.',
+    '- Choose the member whose role, skills and current workload fit the task best.',
+    '- Keep workloads balanced across members using their points already assigned plus the points you handout.',
+    '- Assign a single member unless the task genuinely needs shared work; do not assign everyone.',
+    '- Only use ids from the remaining member list and the task list.',
+    '- Return only valid JSON matching the requested schema.',
+  ].join('\n')
+}
+
+/** Least-loaded member, used as the deterministic fallback. */
+function leastLoaded(members: ReassignmentMember[]): string | null {
+  const sorted = [...members].sort((a, b) => a.workload - b.workload)
+  return sorted[0]?.id ?? null
+}
+
+export function normalizeAssignments(
+  rawAssignments: unknown,
+  input: ReassignmentInput,
+): TaskAssignment[] {
+  const memberIds = new Set(input.members.map((member) => member.id))
+  const fallback = leastLoaded(input.members)
+  const byTask = new Map<string, string[]>()
+
+  if (Array.isArray(rawAssignments)) {
+    for (const raw of rawAssignments) {
+      if (!raw || typeof raw !== 'object') continue
+      const item = raw as Record<string, unknown>
+      const taskId = typeof item.taskId === 'string' ? item.taskId : ''
+      if (!taskId || byTask.has(taskId)) continue
+      const assigneeIds = Array.isArray(item.assigneeIds)
+        ? [
+            ...new Set(
+              item.assigneeIds.filter(
+                (id): id is string => typeof id === 'string' && memberIds.has(id),
+              ),
+            ),
+          ]
+        : []
+      byTask.set(taskId, assigneeIds)
+    }
+  }
+
+  // Every task must end up owned by someone; missing or invalid picks fall back
+  // to the member with the smallest current workload.
+  return input.tasks.map((task) => {
+    const chosen = byTask.get(task.id) ?? []
+    if (chosen.length > 0) return { taskId: task.id, assigneeIds: chosen }
+    return { taskId: task.id, assigneeIds: fallback ? [fallback] : [] }
+  })
+}
+
+export async function generateReassignmentPlan(
+  input: ReassignmentInput,
+): Promise<{ model: string; assignments: TaskAssignment[] }> {
+  const { model, data } = await requestJson(
+    buildReassignmentPrompt(input),
+    ASSIGNMENT_SCHEMA,
+  )
+  const assignments = normalizeAssignments(
+    (data as { assignments?: unknown })?.assignments,
+    input,
+  )
+  if (assignments.some((assignment) => assignment.assigneeIds.length === 0)) {
+    throw new GeminiPlanError(
+      'Gemini did not return a usable handover plan. Try again in a moment.',
+      502,
+    )
+  }
+  return { model, assignments }
 }

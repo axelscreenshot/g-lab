@@ -6,9 +6,12 @@ import { Pool } from '@neondatabase/serverless'
 import type {
   AppState,
   Category,
+  ChatMessage,
   LogEntry,
+  PersonalTask,
   Member,
   Notification,
+  PersonalTaskColor,
   Priority,
   Room,
   Status,
@@ -46,7 +49,9 @@ if (!DATABASE_URL) {
     name TEXT NOT NULL,
     initials TEXT NOT NULL,
     color TEXT NOT NULL,
-    role TEXT NOT NULL
+    role TEXT NOT NULL,
+    bio TEXT NOT NULL DEFAULT '',
+    avatar_id TEXT
   );
 
   CREATE TABLE IF NOT EXISTS accounts (
@@ -74,6 +79,7 @@ if (!DATABASE_URL) {
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     description TEXT NOT NULL,
+    icon_id TEXT,
     code TEXT NOT NULL UNIQUE COLLATE NOCASE,
     tone TEXT NOT NULL,
     deadline TEXT NOT NULL,
@@ -149,6 +155,55 @@ if (!DATABASE_URL) {
     at TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS room_messages (
+    id TEXT PRIMARY KEY,
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    body TEXT NOT NULL,
+    attachment_id TEXT REFERENCES files(id) ON DELETE SET NULL,
+    at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS room_messages_room_at_idx
+    ON room_messages (room_id, at);
+
+  CREATE TABLE IF NOT EXISTS direct_messages (
+    id TEXT PRIMARY KEY,
+    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    recipient_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    body TEXT NOT NULL,
+    attachment_id TEXT REFERENCES files(id) ON DELETE SET NULL,
+    at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS direct_messages_pair_at_idx
+    ON direct_messages (member_id, recipient_id, at);
+
+  CREATE TABLE IF NOT EXISTS personal_tasks (
+    id TEXT PRIMARY KEY,
+    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    color TEXT NOT NULL DEFAULT 'teal',
+    due TEXT,
+    done_at TEXT,
+    attachment_id TEXT REFERENCES files(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS personal_tasks_member_idx
+    ON personal_tasks (member_id, due);
+
+  CREATE TABLE IF NOT EXISTS presence_sessions (
+    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL,
+    seen_at INTEGER NOT NULL,
+    PRIMARY KEY (member_id, client_id)
+  );
+
+  CREATE INDEX IF NOT EXISTS presence_sessions_seen_at_idx
+    ON presence_sessions (seen_at);
+
   CREATE TABLE IF NOT EXISTS notifications (
     id TEXT PRIMARY KEY,
     member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
@@ -171,6 +226,31 @@ if (!DATABASE_URL) {
   if (!fileColumns.some((column) => column.name === 'blob_path')) {
     db.exec('ALTER TABLE files ADD COLUMN blob_path TEXT')
   }
+  const messageColumns = db.prepare('PRAGMA table_info(room_messages)').all() as { name: string }[]
+  if (!messageColumns.some((column) => column.name === 'attachment_id')) {
+    db.exec('ALTER TABLE room_messages ADD COLUMN attachment_id TEXT REFERENCES files(id) ON DELETE SET NULL')
+  }
+  const memberColumns = db.prepare('PRAGMA table_info(members)').all() as { name: string }[]
+  if (!memberColumns.some((column) => column.name === 'bio')) {
+    db.exec("ALTER TABLE members ADD COLUMN bio TEXT NOT NULL DEFAULT ''")
+  }
+  if (!memberColumns.some((column) => column.name === 'avatar_id')) {
+    db.exec('ALTER TABLE members ADD COLUMN avatar_id TEXT')
+  }
+  const roomColumns = db.prepare('PRAGMA table_info(rooms)').all() as { name: string }[]
+  if (!roomColumns.some((column) => column.name === 'icon_id')) {
+    db.exec('ALTER TABLE rooms ADD COLUMN icon_id TEXT')
+  }
+  const personalTaskColumns = db.prepare('PRAGMA table_info(personal_tasks)').all() as { name: string }[]
+  if (!personalTaskColumns.some((column) => column.name === 'description')) {
+    db.exec("ALTER TABLE personal_tasks ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+  }
+  if (!personalTaskColumns.some((column) => column.name === 'color')) {
+    db.exec("ALTER TABLE personal_tasks ADD COLUMN color TEXT NOT NULL DEFAULT 'teal'")
+  }
+  if (!personalTaskColumns.some((column) => column.name === 'attachment_id')) {
+    db.exec('ALTER TABLE personal_tasks ADD COLUMN attachment_id TEXT REFERENCES files(id) ON DELETE SET NULL')
+  }
 }
 
 const postgres = DATABASE_URL ? new Pool({ connectionString: DATABASE_URL }) : null
@@ -189,7 +269,7 @@ const POSTGRES_SCHEMA = [
   )`,
   `CREATE TABLE IF NOT EXISTS members (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, initials TEXT NOT NULL, color TEXT NOT NULL,
-    role TEXT NOT NULL, position BIGSERIAL
+    role TEXT NOT NULL, bio TEXT NOT NULL DEFAULT '', avatar_id TEXT, position BIGSERIAL
   )`,
   `CREATE TABLE IF NOT EXISTS accounts (
     id TEXT PRIMARY KEY, member_id TEXT NOT NULL UNIQUE REFERENCES members(id) ON DELETE CASCADE,
@@ -207,7 +287,7 @@ const POSTGRES_SCHEMA = [
   )`,
   `CREATE TABLE IF NOT EXISTS rooms (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, code TEXT NOT NULL UNIQUE,
-    tone TEXT NOT NULL, deadline TEXT NOT NULL, owner_id TEXT NOT NULL REFERENCES members(id),
+    icon_id TEXT, tone TEXT NOT NULL, deadline TEXT NOT NULL, owner_id TEXT NOT NULL REFERENCES members(id),
     created_at TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS room_members (
@@ -246,6 +326,36 @@ const POSTGRES_SCHEMA = [
     id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     member_id TEXT NOT NULL REFERENCES members(id), body TEXT NOT NULL, at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS room_messages (
+    id TEXT PRIMARY KEY, room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    body TEXT NOT NULL, attachment_id TEXT REFERENCES files(id) ON DELETE SET NULL,
+    at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS room_messages_room_at_idx
+    ON room_messages (room_id, at)`,
+  `CREATE TABLE IF NOT EXISTS direct_messages (
+    id TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    recipient_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    body TEXT NOT NULL, attachment_id TEXT REFERENCES files(id) ON DELETE SET NULL,
+    at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS direct_messages_pair_at_idx
+    ON direct_messages (member_id, recipient_id, at)`,
+  `CREATE TABLE IF NOT EXISTS personal_tasks (
+    id TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', color TEXT NOT NULL DEFAULT 'teal',
+    due TEXT, done_at TEXT, attachment_id TEXT REFERENCES files(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS personal_tasks_member_idx ON personal_tasks (member_id, due)`,
+  `CREATE TABLE IF NOT EXISTS presence_sessions (
+    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL, seen_at BIGINT NOT NULL,
+    PRIMARY KEY (member_id, client_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS presence_sessions_seen_at_idx
+    ON presence_sessions (seen_at)`,
   `CREATE TABLE IF NOT EXISTS notifications (
     id TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
@@ -260,6 +370,17 @@ export async function initializeDatabase(): Promise<void> {
     await postgres.query(statement)
   }
   await postgres.query('ALTER TABLE files ADD COLUMN IF NOT EXISTS blob_path TEXT')
+  await postgres.query(
+    'ALTER TABLE room_messages ADD COLUMN IF NOT EXISTS attachment_id TEXT REFERENCES files(id) ON DELETE SET NULL',
+  )
+  await postgres.query("ALTER TABLE members ADD COLUMN IF NOT EXISTS bio TEXT NOT NULL DEFAULT ''")
+  await postgres.query('ALTER TABLE members ADD COLUMN IF NOT EXISTS avatar_id TEXT')
+  await postgres.query('ALTER TABLE rooms ADD COLUMN IF NOT EXISTS icon_id TEXT')
+  await postgres.query("ALTER TABLE personal_tasks ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT ''")
+  await postgres.query("ALTER TABLE personal_tasks ADD COLUMN IF NOT EXISTS color TEXT NOT NULL DEFAULT 'teal'")
+  await postgres.query(
+    'ALTER TABLE personal_tasks ADD COLUMN IF NOT EXISTS attachment_id TEXT REFERENCES files(id) ON DELETE SET NULL',
+  )
   await postgres.query('CREATE UNIQUE INDEX IF NOT EXISTS rooms_code_upper_idx ON rooms (upper(code))')
 }
 
@@ -418,10 +539,62 @@ export function newId(prefix: string): string {
   return `${prefix}-${crypto.randomUUID()}`
 }
 
+export async function touchPresence(
+  memberId: string,
+  clientId: string,
+  ttlMs: number,
+): Promise<string[]> {
+  const now = Date.now()
+  await dbRun('DELETE FROM presence_sessions WHERE seen_at <= ?', now - ttlMs)
+  await dbRun(
+    `INSERT INTO presence_sessions (member_id, client_id, seen_at) VALUES (?, ?, ?)
+     ON CONFLICT(member_id, client_id) DO UPDATE SET seen_at = excluded.seen_at`,
+    memberId,
+    clientId,
+    now,
+  )
+  return listOnlineMemberIds(ttlMs)
+}
+
+export async function removePresence(memberId: string, clientId: string): Promise<boolean> {
+  const existing = await dbGet(
+    'SELECT 1 FROM presence_sessions WHERE member_id = ? AND client_id = ?',
+    memberId,
+    clientId,
+  )
+  if (!existing) return false
+  await dbRun(
+    'DELETE FROM presence_sessions WHERE member_id = ? AND client_id = ?',
+    memberId,
+    clientId,
+  )
+  return true
+}
+
+export async function listOnlineMemberIds(ttlMs: number): Promise<string[]> {
+  const rows = await dbAll<{ member_id: string }>(
+    'SELECT DISTINCT member_id FROM presence_sessions WHERE seen_at > ?',
+    Date.now() - ttlMs,
+  )
+  return rows.map((row) => row.member_id)
+}
+
+export async function prunePresence(ttlMs: number): Promise<boolean> {
+  const cutoff = Date.now() - ttlMs
+  const stale = await dbGet<{ count: number | string }>(
+    'SELECT COUNT(*) AS count FROM presence_sessions WHERE seen_at <= ?',
+    cutoff,
+  )
+  if (!Number(stale?.count ?? 0)) return false
+  await dbRun('DELETE FROM presence_sessions WHERE seen_at <= ?', cutoff)
+  return true
+}
+
 interface RoomRow {
   id: string
   title: string
   description: string
+  icon_id: string | null
   code: string
   tone: Tone
   deadline: string
@@ -525,6 +698,77 @@ async function commentsFor(taskId: string): Promise<TaskComment[]> {
   }))
 }
 
+interface ChatMessageRow {
+  id: string
+  memberId: string
+  recipientId?: string
+  body: string
+  at: string
+  attachmentId: string | null
+}
+
+async function chatMessageFromRow(row: ChatMessageRow): Promise<ChatMessage> {
+  const attachment = toAttachment(await fileById(row.attachmentId))
+  return {
+    id: row.id,
+    memberId: row.memberId,
+    ...(row.recipientId ? { recipientId: row.recipientId } : {}),
+    body: row.body,
+    at: row.at,
+    ...(attachment ? { attachment } : {}),
+  }
+}
+
+async function messagesFor(roomId: string): Promise<ChatMessage[]> {
+  const rows = await dbAll<ChatMessageRow>(
+    `SELECT id, member_id AS memberId, body, at, attachment_id AS attachmentId
+     FROM room_messages WHERE room_id = ? ORDER BY at DESC LIMIT 100`,
+    roomId,
+  )
+  return Promise.all(rows.reverse().map(chatMessageFromRow))
+}
+
+export async function personalTasksFor(memberId: string): Promise<PersonalTask[]> {
+  const rows = await dbAll<{
+    id: string
+    title: string
+    description: string
+    color: PersonalTaskColor
+    due: string | null
+    done_at: string | null
+    attachment_id: string | null
+    created_at: string
+  }>(
+    `SELECT id, title, description, color, due, done_at, attachment_id, created_at
+     FROM personal_tasks WHERE member_id = ?
+     ORDER BY created_at ASC`,
+    memberId,
+  )
+  return Promise.all(rows.map(async (row) => ({
+    id: row.id,
+    title: row.title,
+    ...(row.description ? { description: row.description } : {}),
+    color: row.color,
+    attachment: toAttachment(await fileById(row.attachment_id)),
+    due: row.due,
+    done: Boolean(row.done_at),
+    createdAt: row.created_at,
+  })))
+}
+
+async function directMessagesFor(memberId: string): Promise<ChatMessage[]> {
+  const rows = await dbAll<ChatMessageRow>(
+    `SELECT id, member_id AS memberId, recipient_id AS recipientId, body, at,
+            attachment_id AS attachmentId
+     FROM direct_messages
+     WHERE member_id = ? OR recipient_id = ?
+     ORDER BY at DESC LIMIT 300`,
+    memberId,
+    memberId,
+  )
+  return Promise.all(rows.reverse().map(chatMessageFromRow))
+}
+
 function parseRevision(raw: string | null): TaskRevision | undefined {
   if (!raw) return undefined
   try {
@@ -588,23 +832,27 @@ export async function isRoomMember(roomId: string, memberId: string): Promise<bo
 
 async function roomFromRow(row: RoomRow): Promise<Room> {
   const order = postgres ? 'position' : 'rowid'
-  const [members, tasks] = await Promise.all([
+  const [members, tasks, messages, icon] = await Promise.all([
     dbAll<{ member_id: string }>(
       `SELECT member_id FROM room_members WHERE room_id = ? ORDER BY ${order}`,
       row.id,
     ),
     roomTasks(row.id),
+    messagesFor(row.id),
+    fileById(row.icon_id),
   ])
   return {
     id: row.id,
     title: row.title,
     description: row.description,
+    icon: toAttachment(icon),
     code: row.code,
     tone: row.tone,
     deadline: row.deadline,
     ownerId: row.owner_id,
     memberIds: members.map((entry) => entry.member_id),
     tasks,
+    messages,
     createdAt: row.created_at,
   }
 }
@@ -620,10 +868,35 @@ export async function userRooms(memberId: string): Promise<Room[]> {
   return Promise.all(rows.map(roomFromRow))
 }
 
-export function directoryMembers(): Promise<Member[]> {
-  return dbAll<Member>(
-    `SELECT id, name, initials, color, role FROM members ORDER BY ${postgres ? 'position' : 'rowid'}`,
+interface DirectoryMemberRow {
+  id: string
+  name: string
+  initials: string
+  color: string
+  role: string
+  bio: string
+  avatar_id: string | null
+  username: string | null
+}
+
+export async function directoryMembers(): Promise<Member[]> {
+  const rows = await dbAll<DirectoryMemberRow>(
+    `SELECT m.id, m.name, m.initials, m.color, m.role, m.bio,
+            m.avatar_id, a.username
+     FROM members m
+     LEFT JOIN accounts a ON a.member_id = m.id
+     ORDER BY m.${postgres ? 'position' : 'rowid'}`,
   )
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    initials: row.initials,
+    color: row.color,
+    role: row.role,
+    ...(row.username ? { username: row.username } : {}),
+    ...(row.bio ? { bio: row.bio } : {}),
+    ...(row.avatar_id ? { avatarUrl: `/api/files/${row.avatar_id}` } : {}),
+  }))
 }
 
 function localToday(): string {
@@ -697,10 +970,12 @@ export async function buildState(memberId: string | null): Promise<AppState> {
       rooms: [],
       logs: [],
       notifications: [],
+      directMessages: [],
+      myTasks: [],
     }
   }
 
-  const [accounts, logs, rooms, storedNotifications] = await Promise.all([
+  const [accounts, logs, rooms, storedNotifications, directMessages, myTasks] = await Promise.all([
     dbAll<AppState['accounts'][number]>(
       'SELECT id, member_id AS memberId, email, username FROM accounts WHERE member_id = ?',
       memberId,
@@ -712,6 +987,8 @@ export async function buildState(memberId: string | null): Promise<AppState> {
     ),
     userRooms(memberId),
     eventNotifications(memberId),
+    directMessagesFor(memberId),
+    personalTasksFor(memberId),
   ])
   const notifications = [...reminderNotifications(memberId, rooms), ...storedNotifications]
 
@@ -723,5 +1000,7 @@ export async function buildState(memberId: string | null): Promise<AppState> {
     rooms,
     logs,
     notifications,
+    directMessages,
+    myTasks,
   }
 }

@@ -54,3 +54,10 @@ package-lock.json
 Thumbs.db
 desktop.ini
 *.swp
+
+# Screenshots, recordings and other local throwaway capture files
+screenshots/
+*-screenshots/
+*.webm
+*.tmp
+.tmp/

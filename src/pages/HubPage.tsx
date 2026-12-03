@@ -1,8 +1,19 @@
-import { Calendar, Folder, Plus, Trash2, UserPlus, Users } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import {
+  Calendar,
+  Folder,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  Trash2,
+  UserPlus,
+  Users,
+} from 'lucide-react'
 import type { Member, Room } from '../types'
 import { formatShort, formatToday } from '../lib/date'
 import { progressTone, roomProgress } from '../lib/selectors'
 import { EmptyState, ProgressBar } from '../components/ui'
+import { RoomInfoModal } from '../components/RoomInfoModal'
 
 export function HubPage({
   rooms,
@@ -21,6 +32,16 @@ export function HubPage({
   onOpenJoin: () => void
   onDeleteRoom: (room: Room) => void
 }) {
+  const [menuRoomId, setMenuRoomId] = useState<string | null>(null)
+  const [editingRoom, setEditingRoom] = useState<Room | null>(null)
+
+  useEffect(() => {
+    if (!menuRoomId) return undefined
+    const close = () => setMenuRoomId(null)
+    window.addEventListener('mousedown', close)
+    return () => window.removeEventListener('mousedown', close)
+  }, [menuRoomId])
+
   return (
     <div className="mx-auto max-w-6xl px-5 py-7 sm:px-8 sm:py-10">
       <h2 className="text-2xl font-extrabold tracking-tight text-slate-950 sm:text-3xl">
@@ -67,9 +88,19 @@ export function HubPage({
                 className="panel group cursor-pointer p-5 text-left transition hover:border-teal-300 hover:shadow-md"
               >
                 <div className="flex items-start justify-between">
-                  <div className={`grid size-11 place-items-center ${tone.icon}`}>
-                    <Folder size={20} />
-                  </div>
+                  {room.icon ? (
+                    <div className="group-photo size-11 shrink-0 overflow-hidden border border-slate-200 bg-slate-100">
+                      <img
+                        src={room.icon.url}
+                        alt={`${room.title} group photo`}
+                        className="size-full object-cover"
+                      />
+                    </div>
+                  ) : (
+                    <div className={`grid size-11 place-items-center ${tone.icon}`}>
+                      <Folder size={20} />
+                    </div>
+                  )}
                   <div className="flex items-center gap-1.5">
                     <span
                       className={`px-2 py-1 text-[11px] font-bold tracking-[.04em] ${
@@ -80,18 +111,58 @@ export function HubPage({
                     >
                       {leader ? 'Leader' : 'Member'}
                     </span>
-                    <button
-                      type="button"
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        onDeleteRoom(room)
-                      }}
-                      aria-label={`${leader ? 'Delete' : 'Leave'} ${room.title}`}
-                      title={leader ? 'Delete room' : 'Leave room'}
-                      className="grid size-7 place-items-center border border-slate-200 text-slate-300 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600"
-                    >
-                      <Trash2 size={13} />
-                    </button>
+                    <div className="relative">
+                      <button
+                        type="button"
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          setMenuRoomId((value) => (value === room.id ? null : room.id))
+                        }}
+                        onMouseDown={(event) => event.stopPropagation()}
+                        aria-label={`Project options for ${room.title}`}
+                        aria-haspopup="menu"
+                        aria-expanded={menuRoomId === room.id}
+                        className="grid size-7 place-items-center border border-slate-200 text-slate-400 transition hover:border-slate-300 hover:bg-slate-50 hover:text-slate-700"
+                      >
+                        <MoreHorizontal size={15} />
+                      </button>
+                      {menuRoomId === room.id && (
+                        <div
+                          role="menu"
+                          onMouseDown={(event) => event.stopPropagation()}
+                          className="absolute right-0 top-8 z-20 w-40 border border-slate-200 bg-white py-1 shadow-lg"
+                        >
+                          {leader && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={(event) => {
+                                event.stopPropagation()
+                                setMenuRoomId(null)
+                                setEditingRoom(room)
+                              }}
+                              className="flex w-full items-center gap-2 px-3 py-2 text-left text-[11px] font-bold text-slate-600 transition hover:bg-slate-50"
+                            >
+                              <Pencil size={12} />
+                              Edit project
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              setMenuRoomId(null)
+                              onDeleteRoom(room)
+                            }}
+                            className="flex w-full items-center gap-2 px-3 py-2 text-left text-[11px] font-bold text-rose-600 transition hover:bg-rose-50"
+                          >
+                            <Trash2 size={12} />
+                            {leader ? 'Delete project' : 'Leave project'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
 
@@ -136,6 +207,10 @@ export function HubPage({
         {rooms.length} active room{rooms.length === 1 ? '' : 's'} · {members.length} people in the
         G-Lab directory
       </p>
+
+      {editingRoom && (
+        <RoomInfoModal room={editingRoom} onClose={() => setEditingRoom(null)} />
+      )}
     </div>
   )
 }
